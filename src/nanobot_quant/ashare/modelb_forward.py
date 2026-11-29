@@ -31,9 +31,19 @@
 ============================  ===================================================
 ``state_observations.jsonl``  每个标的每个交易日一行：状态 + ADX/EMA/斜率/spot
 ``option_observations.jsonl`` 每个标的每个交易日一行：候选 put 的 bid/ask/IV/delta
+``forward_decisions.jsonl``   决策意图行（§33.87.10）：状态门 / 资金门 / 自管担保
 ``forward_outcomes.jsonl``    结算行（按 ``observation_id`` 引用上面的行）
+``portfolio_daily.jsonl``     每日账户快照（资金曲线，来自券商结算单录入）
+``account_snapshots.jsonl``   账户快照原始行（``account_snapshot.py`` 写入）
 ``modelb_forward_events.jsonl`` runner 动作流水（与 tape 同构，落在 ``ashare_tape/``）
 ============================  ===================================================
+
+**§33.87.10 第一档字段（schema v2）**：决策行给 ``cash_available_at_entry`` /
+``reject_reason`` / ``collateral_self`` / ``collateral_exchange``；结算行给
+``margin_days`` / ``option_exit_reason`` / ``expiry_itm_status`` / ``exercise_status``
+/ ``assignment_qty`` / ``delivery_qty`` / ``valuation_a|b|c`` + ``valuation_stale``。
+**缺数据一律 null + 原因**，不估算：账户现金只来自 ``account_snapshots.jsonl``
+（券商结算单 / QMT 导出），没有快照就是 ``cash_src="none"``，不假设资金量。
 
 **两条硬约束**：
 
@@ -48,6 +58,7 @@
 
 from __future__ import annotations
 
+import csv
 import json
 import os
 import time
@@ -56,6 +67,8 @@ from pathlib import Path
 
 from ..live_runner_base import LiveRunnerBase
 from .. import credential_registry as creg
+from ..bs_pricing import bs_price, implied_vol
+from . import account_snapshot as acct
 from . import option_chain as oc
 from . import tape
 from .td_panel import drop_unclosed, fetch_klines, tx_code
@@ -67,11 +80,13 @@ EVENTS_NAME = "modelb_forward_events.jsonl"
 
 STATE_FILE = "state_observations.jsonl"
 OPTION_FILE = "option_observations.jsonl"
+DECISION_FILE = "forward_decisions.jsonl"
 OUTCOME_FILE = "forward_outcomes.jsonl"
+PORTFOLIO_FILE = "portfolio_daily.jsonl"
 BARS_CACHE = "bars_15m.json"
 
 RULE_VERSION = "modelb_state_v2"
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 # ── 冻结参数（改动必须升 rule_version，否则历史读法与现读法不可比）──────
 DECIDE_HHMMSS = "144500"
@@ -85,6 +100,20 @@ DELTA_TARGET, DELTA_TOL = 0.25, 0.04
 DTE_MIN, DTE_MAX = 4, 35
 HORIZON_DAYS = 5            # 前向结算持有交易日数（冻结）
 FEE_SELL, FEE_BUY = 1.2, 1.7   # 期权每张手续费（元）；卖出开仓 / 买入平仓
+# 记录器的费用口径（**不改**）：沿用交易所公开费率的保守值 2.9 元/张往返。
+# 实测（2026-11-29 结算单）卖开 0.00 + 买平 1.70 = 1.70 元/张，差 1.2 元/张；
+# 两者都在每个结算行里显式落 fee_open / fee_close / fee_basis，不靠常量猜。
+FEE_BASIS = "published_conservative"
+
+# 三档估值的「新鲜」阀值（§33.87.5：报价龄必须自带，不得静默用旧价）
+QUOTE_MAX_AGE_MIN = 25      # A 档（tape 双边报价）
+OPT_CLOSE_MAX_GAP_MIN = 10  # B 档（期权 1m 最后收盘代理）
+
+# 决策行拒绝原因（§33.87.10；顺序即判定优先级，实现枚举见文档）
+REJECT_REASONS = ("state_warmup", "state_gate", "no_contract", "dte_window",
+                  "delta_band", "no_collateral", "no_cash_data", "no_cash")
+# 记录器的退出原因（**测量口径**，与策略账本的六值分开记）
+EXIT_REASONS = ("horizon_close", "to_expiry_otm", "to_expiry_itm")
 
 DEFAULT_INTERVAL_S = 300
 INTERVAL_RANGE = (60, 3600)
@@ -177,6 +206,14 @@ def option_path() -> Path:
     return research_dir() / OPTION_FILE
 
 
+def decision_path() -> Path:
+    return research_dir() / DECISION_FILE
+
+
+def portfolio_path() -> Path:
+    return research_dir() / PORTFOLIO_FILE
+
+
 def outcome_path() -> Path:
     return research_dir() / OUTCOME_FILE
 
@@ -221,6 +258,14 @@ def load_options(limit: int | None = None) -> list[dict]:
 
 def load_outcomes(limit: int | None = None) -> list[dict]:
     return _load(outcome_path(), limit)
+
+
+def load_decisions(limit: int | None = None) -> list[dict]:
+    return _load(decision_path(), limit)
+
+
+def load_portfolio(limit: int | None = None) -> list[dict]:
+    return _load(portfolio_path(), limit)
 
 
 def _write_json(path: Path, obj) -> None:
@@ -551,9 +596,10 @@ def record_observations(symbols: list[str] | None = None, now: datetime | None =
     dts = decide_ts(now, cfg["decide_hm"])
     done_states = _recorded_ids(state_path())
     done_opts = _recorded_ids(option_path())
+    done_dec = _recorded_ids(decision_path())
     stamp = datetime.now(CN).strftime("%Y-%m-%dT%H:%M:%S+08:00")
     res = {"day": today, "decision_ts": dts, "states": [], "options": [],
-           "skipped": [], "errors": []}
+           "decisions": [], "skipped": [], "errors": []}
 
     for sym in symbols:
         oid = f"{sym}-{today}"
@@ -633,6 +679,11 @@ def record_observations(symbols: list[str] | None = None, now: datetime | None =
                 "mid": _num(target.get("mid")), "iv": _num(target.get("iv")),
                 "delta": _num(target.get("delta")),
                 "mult": mult, "mult_src": units.get("source") or "",
+                # §33.87.10：交易所每张保证金取自 contracts_all 快照（导出日单点，
+                # 不是决策日实时值——带 src/asof 标签，不冒充当天冻结额）
+                "margin_unit": (units.get("units") or {}).get(
+                    code.split(".")[0], {}).get("margin_unit"),
+                "unit_src": units.get("source") or "",
             }
             orow["in_dte_window"] = bool(dte is not None and DTE_MIN <= float(dte) <= DTE_MAX)
             orow["delta_in_band"] = bool(
@@ -641,6 +692,12 @@ def record_observations(symbols: list[str] | None = None, now: datetime | None =
         _append(option_path(), orow)
         res["options"].append({"symbol": sym, "contract": (orow["contract"] or {}).get("code"),
                                "reason": orow["reason"]})
+
+        drow = _decision_row(oid, sym, today, stamp, srow, orow, cfg)
+        if oid not in done_dec:            # 幂等：同一观察只写一条决策
+            _append(decision_path(), drow)
+            res["decisions"].append({"symbol": sym, "action": drow["action"],
+                                     "reject_reason": drow["reject_reason"]})
     return res
 
 
@@ -699,6 +756,170 @@ def _tape_quotes_for(code: str, days: list[str], clock: str,
     return best
 
 
+def _digits8(v) -> str:
+    s = "".join(ch for ch in str(v or "") if ch.isdigit())
+    return s[:8] if len(s) >= 8 else ""
+
+
+def _close_on(days: list[tuple], day: str):
+    """该日期（或之前最近交易日）的 ETF 收盘价；不在区间内返回 None。"""
+    hit = next((b for b in days if b[0] == day), None)
+    if hit:
+        return hit[2]
+    before = [b for b in days if b[0] <= day]
+    return before[-1][2] if before else None
+
+
+def _t_years(expiry_day: str, day: str) -> float | None:
+    try:
+        d0 = datetime.strptime(day, "%Y%m%d")
+        d1 = datetime.strptime(expiry_day, "%Y%m%d")
+    except (TypeError, ValueError):
+        return None
+    return max(0.0, (d1 - d0).days / 365.0)
+
+
+def _ashare_data_root() -> Path:
+    """本地 A 股数据集根（``{storage 父目录}/ashare_data``）。"""
+    return Path(creg._get_storage_dir()).parent / "ashare_data"
+
+
+def _option_close_at(symbol: str, code: str, expiry, day: str,
+                     clock: str) -> dict | None:
+    """期权 1m 最后收盘（B 档估值：历史成交代理，**不是**可执行价）。
+
+    只扫「同标的 + 同到期月」的分片；取 ``ts <= day+clock`` 的最后一根。
+    找不到 / 无分片 ⇒ ``None``（绝不 ffill 到别的日子冒充当天报价）。
+    """
+    key = str(code or "").split(".")[0]
+    month = _digits8(expiry)[:6]
+    prefix = str(symbol or "").replace(".", "")
+    if not (key and month and prefix):
+        return None
+    root = _ashare_data_root() / "qmt-option-1m"
+    if not root.exists():
+        return None
+    target = f"{day}{clock}00"
+    try:
+        ref = datetime.strptime(target, "%Y%m%d%H%M%S")
+    except ValueError:
+        return None
+    runs = sorted((p for p in root.glob("run_*") if p.is_dir()),
+                  key=lambda p: p.name, reverse=True)
+    for run in runs:
+        files = sorted(run.glob(f"opt1m_{prefix}_{month}_*.csv"))
+        if not files:
+            continue
+        found_ts, found_px = "", None
+        for f in files:
+            try:
+                with open(f, encoding="utf-8-sig", newline="") as fh:
+                    for r in csv.DictReader(fh):
+                        if str(r.get("code") or "").split(".")[0] != key:
+                            continue
+                        ts = str(r.get("ts") or "")
+                        if len(ts) < 14 or ts > target:
+                            continue
+                        px = _num(r.get("close"))
+                        if px is None:
+                            continue
+                        if ts > found_ts:
+                            found_ts, found_px = ts, px
+            except (OSError, csv.Error):
+                continue
+        if found_ts:
+            try:
+                dt = datetime.strptime(found_ts[:14], "%Y%m%d%H%M%S")
+            except ValueError:
+                return None
+            return {"px": found_px, "ts": found_ts,
+                    "gap_min": round(abs((ref - dt).total_seconds()) / 60.0, 1)}
+    return None
+
+
+def _bs_valuation(spot, strike, t, sigma, mult) -> float | None:
+    """C 档估值：**固定入场 IV** 的 BS 反事实价（元/张）。"""
+    if not spot or not strike or not sigma or not mult or not t:
+        return None
+    try:
+        px = bs_price(float(spot), float(strike), float(t), float(sigma), right="P")
+    except Exception:                                        # noqa: BLE001
+        return None
+    return None if px is None else round(float(px) * float(mult), 2)
+
+
+def _decision_row(oid: str, sym: str, today: str, stamp: str,
+                  srow: dict, orow: dict, cfg: dict) -> dict:
+    """决策意图行（§33.87.10）：状态门 → 合约 → DTE → Delta → 担保 → 资金。
+
+    记录器**不持仓、不下单**，这里记的是「在冻结规则原型下当时会怎么做」与
+    为什么没做。资金只来自账户快照，没有快照就是 ``no_cash_data``——不假设资金。
+    """
+    con = orow.get("contract") or {}
+    strike = _num(con.get("strike"))
+    mult = _num(con.get("mult"))
+    qty = 1                              # 冻结原型：每标的每日 1 张
+    cash = acct.latest(today)
+    cash_av = _num(cash.get("cash_available")) if cash else None
+    coll_self = round(strike * mult * qty, 2) if (strike and mult) else None
+    mu = _num(con.get("margin_unit"))
+    coll_ex = round(mu * qty, 2) if mu is not None else None
+    bid = _num(con.get("bid"))
+    premium_net = (None if (bid is None or mult is None)
+                   else round(bid * mult - FEE_SELL, 2))
+
+    st = srow.get("state")
+    if st is None:
+        action, reason = "reject", "state_warmup"
+    elif st == "U":
+        action, reason = "reject", "state_gate"
+    elif not con.get("code"):
+        action, reason = "reject", "no_contract"
+    elif not orow.get("in_dte_window"):
+        action, reason = "reject", "dte_window"
+    elif not orow.get("delta_in_band"):
+        action, reason = "reject", "delta_band"
+    elif coll_self is None:
+        action, reason = "reject", "no_collateral"
+    elif cash_av is None:
+        action, reason = "reject", "no_cash_data"
+    elif cash_av < coll_self:
+        action, reason = "reject", "no_cash"
+    else:
+        action, reason = "open", ""
+
+    return {
+        "v": SCHEMA_VERSION, "rule_version": RULE_VERSION,
+        "observation_id": oid, "recorded_at": stamp, "symbol": sym, "day": today,
+        "decide_at": srow.get("decide_at"), "state": st,
+        "action": action, "reject_reason": reason, "qty": qty,
+        "contract": con.get("code"), "strike": strike,
+        "expiry": con.get("expiry"), "dte": con.get("dte"),
+        "delta": con.get("delta"), "iv": con.get("iv"), "bid": bid,
+        "mult": mult, "mult_src": con.get("mult_src") or "",
+        # —— 资金门（§33.87：自管 100% 全损；交易所冻结额只作并列参考）
+        "cash_available_at_entry": None if cash_av is None else round(cash_av, 2),
+        "cash_src": str(cash.get("source") or ("none" if not cash else "manual")),
+        "cash_asof": str(cash.get("day") or ""),
+        "cash_age_days": cash.get("age_days"),
+        "cash_stale": bool(cash.get("stale")) if cash else None,
+        "cash_check": str(cash.get("check") or ""),
+        "cash_derived": bool(cash.get("cash_derived")) if cash else None,
+        "collateral_self": coll_self,
+        "collateral_self_src": "calc_100pct_full_loss" if coll_self else "",
+        "collateral_exchange": coll_ex,
+        "collateral_exchange_src": ("qmt_contracts_snapshot" if coll_ex is not None
+                                   else "unavailable"),
+        "collateral_exchange_asof": (str(con.get("unit_src") or "")
+                                     if coll_ex is not None else ""),
+        "gross_delivery_cash_need": coll_self,
+        "premium_net_est": premium_net,
+        "max_loss_at_expiry": (None if (coll_self is None or premium_net is None)
+                               else round(coll_self - premium_net, 2)),
+        "delta_target": cfg.get("delta_target"),
+    }
+
+
 def settle_outcomes(now: datetime | None = None, cfg: dict | None = None) -> dict:
     """为已到期（≥ horizon 交易日）的观察追加 outcomes（每 id 只写一次）。"""
     cfg = cfg or forward_config()
@@ -744,6 +965,7 @@ def settle_outcomes(now: datetime | None = None, cfg: dict | None = None) -> dic
         o = options.get(oid) or {}
         con = o.get("contract") or {}
         strike = _num(con.get("strike"))
+        mult = _num(con.get("mult"))
         out = {
             "v": SCHEMA_VERSION, "rule_version": RULE_VERSION,
             "observation_id": oid, "symbol": sym, "state": srow.get("state"),
@@ -764,34 +986,168 @@ def settle_outcomes(now: datetime | None = None, cfg: dict | None = None) -> dic
                     "pnl_yuan": None, "pnl_pct_collateral": None,
                     "collateral_yuan": None},
             "missing": [],
+            "valuation_missing": [],
+            # —— §33.87.10 第一档字段（缺数据一律 null + 原因）
+            "exit_kind": "", "option_exit_reason": "",
+            "expiry_day": None, "expiry_itm_status": None, "exercise_status": None,
+            "assignment_qty": None, "delivery_qty": None,
+            "assignment_na_reason": "research_recorder_no_position",
+            "fee_open": None, "fee_close": None, "fee_basis": "",
+            "margin_days": None, "margin_days_unit": "元×交易日（日级梯形，同钟开平）",
+            "valuation_unit": "元/张",
+            "valuation_a": None, "valuation_a_src": "", "valuation_a_ts": None,
+            "valuation_a_age_min": None,
+            "valuation_b": None, "valuation_b_src": "", "valuation_b_ts": None,
+            "valuation_b_gap_min": None,
+            "valuation_c": None, "valuation_c_src": "", "valuation_c_basis": "",
+            "iv_entry": _num(con.get("iv")), "iv_exit_b": None,
+            "valuation_stale": None, "valuation_max_gap": None,
         }
+
+        expiry_day = _digits8(con.get("expiry"))
+        expired = bool(expiry_day and entry_day < expiry_day <= exit_day)
+        if expired:
+            out["expiry_day"] = expiry_day
+
         if not con.get("code"):
             out["missing"].append("no_contract")
+            out["option_exit_reason"] = "no_contract"
         elif out["put"]["entry_bid"] is None:
             out["missing"].append("no_entry_bid")
+            out["option_exit_reason"] = "no_entry_bid"
+        elif mult is None:
+            out["missing"].append("no_mult")
+            out["option_exit_reason"] = "no_mult"
+        elif expired:
+            # 到期实值 / 作废：结算值 = 内在价值（§33.88.4：ITM 判据用 ETF 当日
+            # 收盘价，**不是**结算单里那个只用于违约罚金的「结算价」字段）
+            settle_close = _close_on(days, expiry_day)
+            out["put"]["settle_close"] = settle_close
+            if settle_close is None:
+                out["missing"].append("no_settle_close")
+                out["option_exit_reason"] = "to_expiry_no_settle_close"
+            else:
+                itm = settle_close < strike
+                intrinsic = max(0.0, strike - settle_close) if itm else 0.0
+                pnl = (out["put"]["entry_bid"] - intrinsic) * mult - FEE_SELL
+                out["put"]["settle_intrinsic"] = round(intrinsic, 6)
+                out["put"]["pnl_yuan"] = round(pnl, 2)
+                out["put"]["collateral_yuan"] = round(strike * mult, 2)
+                out["put"]["pnl_pct_collateral"] = round(pnl / (strike * mult), 6)
+                out["exit_kind"] = "expiry"
+                out["option_exit_reason"] = ("to_expiry_itm" if itm
+                                            else "to_expiry_otm")
+                out["expiry_itm_status"] = "itm" if itm else "otm"
+                out["exercise_status"] = ("itm_research_no_position" if itm
+                                          else "otm_expired_unexercised")
+                out["fee_open"], out["fee_close"] = FEE_SELL, 0.0
+                out["fee_basis"] = FEE_BASIS         # 到期无买平费；行权费实测 0
+                out["valuation_a"] = round(intrinsic * mult, 2)
+                out["valuation_a_src"] = "settlement_intrinsic"
+                out["valuation_a_ts"] = f"{expiry_day} 15:00"
         else:
             q = _tape_quotes_for(str(con["code"]),
                                  [exit_day, days[exit_idx - 1][0] if exit_idx else exit_day],
                                  clock)
             if not q or q.get("ask") is None:
                 out["missing"].append("no_exit_quote")
+                out["option_exit_reason"] = "horizon_close_no_quote"
             else:
                 out["put"]["exit_ask"] = q["ask"]
                 out["put"]["exit_quote_ts"] = q["quote_ts"]
-                mult = _num(con.get("mult"))
-                if mult is None:
-                    out["missing"].append("no_mult")
-                else:
-                    pnl = (out["put"]["entry_bid"] - q["ask"]) * mult - (FEE_SELL + FEE_BUY)
-                    out["put"]["pnl_yuan"] = round(pnl, 2)
-                    collateral = (strike or 0.0) * mult
-                    out["put"]["collateral_yuan"] = round(collateral, 2)
-                    out["put"]["pnl_pct_collateral"] = (
-                        round(pnl / collateral, 6) if collateral else None)
+                pnl = (out["put"]["entry_bid"] - q["ask"]) * mult - (FEE_SELL + FEE_BUY)
+                out["put"]["pnl_yuan"] = round(pnl, 2)
+                out["put"]["collateral_yuan"] = round(strike * mult, 2)
+                out["put"]["pnl_pct_collateral"] = round(pnl / (strike * mult), 6)
+                out["exit_kind"] = "horizon"
+                out["option_exit_reason"] = "horizon_close"
+                out["fee_open"], out["fee_close"] = FEE_SELL, FEE_BUY
+                out["fee_basis"] = FEE_BASIS
+                out["valuation_a"] = round(q["ask"] * mult, 2)
+                out["valuation_a_src"] = "tape_ask"
+                out["valuation_a_ts"] = q.get("quote_ts")
+                out["valuation_a_age_min"] = q.get("age_min")
+
+        # —— 三档估值 B / C（A 已在上面按退出方式填好）
+        if con.get("code") and not expired:
+            b = _option_close_at(sym, con.get("code"), con.get("expiry"),
+                                 exit_day, clock)
+            if b:
+                out["valuation_b"] = round(b["px"] * mult, 2) if mult else None
+                out["valuation_b_src"] = "option_1m_close"
+                out["valuation_b_ts"] = b["ts"]
+                out["valuation_b_gap_min"] = b.get("gap_min")
+            else:
+                out["valuation_missing"].append("no_b_close")
+        if con.get("code") and mult and strike:
+            t = _t_years(_digits8(con.get("expiry")), exit_day)
+            c = _bs_valuation(exit_spot, strike, t, _num(con.get("iv")), mult)
+            if c is None:
+                out["valuation_missing"].append("no_c_iv_or_spot")
+            else:
+                out["valuation_c"] = c
+                out["valuation_c_src"] = "bs_entry_iv"
+                out["valuation_c_basis"] = "entry_iv + exit_daily_close_spot"
+        # 出场 IV 反解（度量波动率变化；与 valuation_c 的固定入场 IV 互为对照）
+        if out.get("valuation_b") is not None and mult and strike and exit_spot:
+            t = _t_years(_digits8(con.get("expiry")), exit_day)
+            if t:
+                try:
+                    out["iv_exit_b"] = round(float(implied_vol(
+                        out["valuation_b"] / mult, exit_spot, strike, t)), 6)
+                except Exception:                            # noqa: BLE001
+                    out["iv_exit_b"] = None
+
+        # —— 时间/资金占用（§33.87：margin_days = ∫Margin dt，日级梯形）
+        if strike and mult:
+            out["margin_days"] = round(strike * mult * (exit_idx - idx), 2)
+
+        # —— 估值新鲜度汇总（A 的报价龄 / B 的成交缺口）
+        ages = [x for x in (out.get("valuation_a_age_min"),
+                            out.get("valuation_b_gap_min")) if x is not None]
+        if ages:
+            out["valuation_max_gap"] = max(ages)
+            out["valuation_stale"] = bool(
+                (out.get("valuation_a_age_min") or 0) > QUOTE_MAX_AGE_MIN
+                or (out.get("valuation_b_gap_min") or 0) > OPT_CLOSE_MAX_GAP_MIN)
+
         _append(outcome_path(), out)
         res["settled"].append({"observation_id": oid, "pnl_yuan": out["put"]["pnl_yuan"],
+                               "exit": out["option_exit_reason"],
                                "missing": out["missing"]})
     return res
+
+
+def record_portfolio_daily(now: datetime | None = None, cfg: dict | None = None) -> dict:
+    """每日组合资金行（§33.87.10 ``portfolio_cash`` / ``portfolio_equity``）。
+
+    数据源**只有**账户快照（券商结算单 / QMT 导出）；没有快照就写一行 null 并在
+    ``na_reason`` 里写清原因——不估算、不沿用前一日的数字（账本要能追溯）。
+    记录器不持仓，所以持仓口径的 ``open_collateral_self`` / ``n_open`` 一律 null。
+    """
+    now = now or tape.now_cn()
+    today = now.strftime("%Y%m%d")
+    if any(str(r.get("day")) == today for r in load_portfolio()):
+        return {"day": today, "skipped": "recorded"}
+    snap = acct.latest(today)
+    cash = _num(snap.get("cash_available"))
+    row = {
+        "v": SCHEMA_VERSION, "day": today,
+        "recorded_at": datetime.now(CN).strftime("%Y-%m-%dT%H:%M:%S+08:00"),
+        "cash": None if cash is None else round(cash, 2),
+        "equity": _num(snap.get("client_equity")),
+        "margin": _num(snap.get("margin_occupied")),
+        "risk_ratio": _num(snap.get("risk_ratio")),
+        "source": str(snap.get("source") or "none"),
+        "asof": str(snap.get("asof") or ""),
+        "age_days": snap.get("age_days"),
+        "check": str(snap.get("check") or ""),
+        "open_collateral_self": None, "n_open": None,
+        "na_reason": "" if snap else "no_account_snapshot",
+        "na_reason_position": "research_recorder_no_position",
+    }
+    _append(portfolio_path(), row)
+    return {"day": today, "row": row}
 
 
 # ══════════════════════ runner ══════════════════════
@@ -806,6 +1162,7 @@ class _ModelBForwardRunner(LiveRunnerBase):
         super().__init__()
         self._logged_start = False
         self._last_settle_day = None
+        self._last_pf_day = None
 
     def load_config(self) -> dict:
         return forward_config()
@@ -831,10 +1188,25 @@ class _ModelBForwardRunner(LiveRunnerBase):
         hm = now.hour * 100 + now.minute
         out: dict = {"ts": now.strftime("%Y-%m-%dT%H:%M:%S"), "recorded": 0, "settled": 0}
 
+        today = now.strftime("%Y%m%d")
+        if self._last_pf_day != today:
+            try:
+                pf = record_portfolio_daily(now=now, cfg=cfg)
+                self._last_pf_day = today
+                if pf.get("row"):
+                    r = pf["row"]
+                    msg = (f"可用 {r['cash']} / 权益 {r['equity']} / 保证金 {r['margin']}"
+                           if r.get("cash") is not None else "无账户快照（cash=null）")
+                    self._log(f"资金快照 {today} → {msg}")
+            except Exception as e:                            # noqa: BLE001
+                out["errors"] = [f"portfolio {type(e).__name__}: {e}"]
+
         if hm >= cfg["decide_hm"]:
             res = record_observations(cfg=cfg, now=now)
             out["recorded"] = len(res["states"])
             out["skipped"] = res["skipped"]
+            if res.get("decisions"):
+                out["decisions"] = res["decisions"]
             if res["errors"]:
                 out["errors"] = res["errors"]
             if res["states"]:
@@ -897,13 +1269,30 @@ def files_summary() -> dict:
     st = load_states()
     op = load_options()
     oc_ = load_outcomes()
+    dec = load_decisions()
+    pf = load_portfolio()
+    cash = acct.latest()
     return {
         "rule_version": RULE_VERSION,
         "states": _info(state_path(), st),
         "options": _info(option_path(), op),
+        "decisions": _info(decision_path(), dec),
         "outcomes": _info(outcome_path(), oc_),
+        "portfolio": _info(portfolio_path(), pf, key="day"),
+        "account": {
+            "rows": len(acct.load_snapshots()), "latest": cash or {},
+        },
         "by_state": {s: sum(1 for r in st if r.get("state") == s)
                      for s in ("U", "D", "R", "None")},
+        "by_action": {
+            "open": sum(1 for r in dec if r.get("action") == "open"),
+            "reject": sum(1 for r in dec if r.get("action") == "reject"),
+        },
+        "reject_reasons": {
+            k: sum(1 for r in dec if r.get("reject_reason") == k)
+            for k in REJECT_REASONS
+            if any(r.get("reject_reason") == k for r in dec)
+        },
         "outcome_pnl": {
             "n": sum(1 for r in oc_ if (r.get("put") or {}).get("pnl_yuan") is not None),
             "sum_yuan": round(sum((r.get("put") or {}).get("pnl_yuan") or 0 for r in oc_), 2),
@@ -927,12 +1316,16 @@ def state() -> dict:
 
 __all__ = [
     "RULE_VERSION", "RESEARCH_DIR_NAME", "PARAMS_NAME", "EVENTS_NAME",
-    "STATE_FILE", "OPTION_FILE", "OUTCOME_FILE", "BARS_CACHE",
+    "STATE_FILE", "OPTION_FILE", "DECISION_FILE", "OUTCOME_FILE", "PORTFOLIO_FILE",
+    "BARS_CACHE", "REJECT_REASONS", "EXIT_REASONS", "QUOTE_MAX_AGE_MIN",
     "DECIDE_HHMMSS", "DELTA_TARGET", "HORIZON_DAYS", "FEE_SELL", "FEE_BUY",
     "DEFAULT_CFG", "forward_config", "save_forward_config", "params_path",
-    "research_dir", "state_path", "option_path", "outcome_path", "bars_cache_path",
-    "load_states", "load_options", "load_outcomes", "load_bars_cache",
+    "research_dir", "state_path", "option_path", "decision_path", "outcome_path",
+    "portfolio_path", "bars_cache_path",
+    "load_states", "load_options", "load_decisions", "load_outcomes", "load_portfolio",
+    "load_bars_cache",
     "to_15m", "adx14", "ema", "wilder", "state_series", "state_at", "decide_ts",
     "update_bars", "pick_target_put", "record_observations", "settle_outcomes",
+    "record_portfolio_daily",
     "record_now", "settle_now", "files_summary", "state", "sync", "stop",
 ]
