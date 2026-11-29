@@ -18,6 +18,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 
 from nanobot_quant.ashare import chain_workbench as cwb
 from nanobot_quant.ashare import contracts as ac
+from nanobot_quant.ashare import account_snapshot as acct
 from nanobot_quant.ashare import iv_panel as ivp
 from nanobot_quant.ashare import params_md as pm
 from nanobot_quant.ashare import paper_strategy as ps
@@ -406,6 +407,38 @@ def register_ashare_routes(app, gatekeeper) -> None:
         if not ok:
             return JSONResponse({"ok": False, "error": err}, status_code=403)
         return JSONResponse({"ok": True, **mfw.state()})
+
+    @app.post("/config/ashare/modelb-forward/snapshot")
+    async def _mf_snapshot(request: Request):
+        """录入账户快照（券商结算单 / QMT 导出）——资金字段的**唯一**来源。
+
+        只收数据、不碰交易：写进 ``research/account_snapshots.jsonl``（append-only），
+        供决策行的 ``cash_available_at_entry`` 与每日资金曲线引用。缺字段就缺，
+        **不接受估算值**：三项都不给直接 400，不静默写一行全 null。
+        """
+        err, ok = _authorized(request, gatekeeper)
+        if not ok:
+            return JSONResponse({"ok": False, "error": err}, status_code=403)
+        try:
+            body = await request.json()
+        except Exception:                                    # noqa: BLE001
+            return JSONResponse({"ok": False, "error": "无效的 JSON 数据"}, status_code=400)
+        if not isinstance(body, dict):
+            return JSONResponse({"ok": False, "error": "请求体必须是对象"}, status_code=400)
+        try:
+            rec = acct.append_snapshot(
+                day=body.get("day"),
+                cash_available=body.get("cash_available"),
+                client_equity=body.get("client_equity"),
+                margin_occupied=body.get("margin_occupied"),
+                source=body.get("source") or "manual",
+                asof=body.get("asof") or "",
+                note=body.get("note") or "",
+            )
+        except (ValueError, OSError) as e:
+            return JSONResponse({"ok": False, "error": str(e)}, status_code=400)
+        return JSONResponse({"ok": True, "snapshot": rec,
+                             "files": mfw.files_summary()})
 
     @app.post("/config/ashare/modelb-forward/run")
     async def _mf_run(request: Request):
