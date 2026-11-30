@@ -68,6 +68,7 @@ from pathlib import Path
 from ..live_runner_base import LiveRunnerBase
 from .. import credential_registry as creg
 from ..bs_pricing import bs_price, implied_vol
+from . import SIM_CAPITAL_BASELINE
 from . import account_snapshot as acct
 from . import option_chain as oc
 from . import tape
@@ -129,6 +130,7 @@ DEFAULT_CFG: dict = {
     "band_pct": 12.0,
     "seed_days": 60,          # 本地 QMT CSV 预热天数（没有就靠实时累积）
     "bars_keep": 2000,        # 15m bar 缓存上限（约 6 年）
+    "sim_capital": SIM_CAPITAL_BASELINE,  # 资金基准（§33.87.14）：模拟池，0=关（只认真实快照）
 }
 
 
@@ -162,6 +164,8 @@ def _normalize(cfg: dict | None) -> dict:
     c["decide_hm"] = _clamp_int(c.get("decide_hm"), 0, 2359, 1445)
     c["horizon_days"] = _clamp_int(c.get("horizon_days"), 1, 60, HORIZON_DAYS)
     c["delta_target"] = _clamp_float(c.get("delta_target"), 0.05, 0.60, DELTA_TARGET)
+    # 资金基准（§33.87.14）：模拟池，0 = 关闭、退回「只认真实快照」旧口径
+    c["sim_capital"] = _clamp_float(c.get("sim_capital"), 0.0, 1e9, SIM_CAPITAL_BASELINE)
     c["expiries"] = _clamp_int(c.get("expiries"), 1, 6, 2)
     c["band_pct"] = _clamp_float(c.get("band_pct"), 3.0, 30.0, 12.0)
     c["seed_days"] = _clamp_int(c.get("seed_days"), 0, 250, 60)
@@ -853,14 +857,28 @@ def _decision_row(oid: str, sym: str, today: str, stamp: str,
     """决策意图行（§33.87.10）：状态门 → 合约 → DTE → Delta → 担保 → 资金。
 
     记录器**不持仓、不下单**，这里记的是「在冻结规则原型下当时会怎么做」与
-    为什么没做。资金只来自账户快照，没有快照就是 ``no_cash_data``——不假设资金。
+    为什么没做。
+
+    资金基准（§33.87.14）：``sim_capital`` 打开（默认 50 万，与模拟账本同值）时
+    门用模拟池金额、``cash_basis="sim"``；真实快照可用资金只并列记
+    ``cash_real_available``、不参与判定。``sim_capital=0`` 时退回旧口径——
+    只认账户快照、没有快照就是 ``no_cash_data``（不假设资金）。
     """
     con = orow.get("contract") or {}
     strike = _num(con.get("strike"))
     mult = _num(con.get("mult"))
     qty = 1                              # 冻结原型：每标的每日 1 张
     cash = acct.latest(today)
-    cash_av = _num(cash.get("cash_available")) if cash else None
+    cash_real = _num(cash.get("cash_available")) if cash else None
+    sim_cap = _num(cfg.get("sim_capital"))
+    sim_on = bool(sim_cap and sim_cap > 0)
+    # 模拟池优先：研究口径验证的是决策逻辑，资金不设限；真实资金量并列记录
+    if sim_on:
+        cash_av, cash_basis = sim_cap, "sim"
+    elif cash_real is not None:
+        cash_av, cash_basis = cash_real, "snapshot"
+    else:
+        cash_av, cash_basis = None, "none"
     coll_self = round(strike * mult * qty, 2) if (strike and mult) else None
     mu = _num(con.get("margin_unit"))
     coll_ex = round(mu * qty, 2) if mu is not None else None
@@ -898,7 +916,12 @@ def _decision_row(oid: str, sym: str, today: str, stamp: str,
         "delta": con.get("delta"), "iv": con.get("iv"), "bid": bid,
         "mult": mult, "mult_src": con.get("mult_src") or "",
         # —— 资金门（§33.87：自管 100% 全损；交易所冻结额只作并列参考）
+        # cash_available_at_entry = 门的输入额；cash_basis 说明它来自哪一层（唯一判据）
         "cash_available_at_entry": None if cash_av is None else round(cash_av, 2),
+        "cash_basis": cash_basis,
+        "cash_sim_capital": (round(sim_cap, 2) if sim_on else None),
+        "cash_real_available": None if cash_real is None else round(cash_real, 2),
+        # 以下字段始终描述**真实快照**本身（与 cash_basis 是不同层，勿混读）
         "cash_src": str(cash.get("source") or ("none" if not cash else "manual")),
         "cash_asof": str(cash.get("day") or ""),
         "cash_age_days": cash.get("age_days"),
@@ -1124,13 +1147,20 @@ def record_portfolio_daily(now: datetime | None = None, cfg: dict | None = None)
     数据源**只有**账户快照（券商结算单 / QMT 导出）；没有快照就写一行 null 并在
     ``na_reason`` 里写清原因——不估算、不沿用前一日的数字（账本要能追溯）。
     记录器不持仓，所以持仓口径的 ``open_collateral_self`` / ``n_open`` 一律 null。
+
+    资金基准（§33.87.14）：本行始终是**真实账户**口径（现金/权益只来自快照），
+    另并列记 ``sim_capital`` / ``cash_basis``——模拟池只服务决策行的资金门，
+    不把真实账户的现金曲线也换成模拟值（两者混算会掩盖执行可行性）。
     """
     now = now or tape.now_cn()
+    cfg = cfg or forward_config()
     today = now.strftime("%Y%m%d")
     if any(str(r.get("day")) == today for r in load_portfolio()):
         return {"day": today, "skipped": "recorded"}
     snap = acct.latest(today)
     cash = _num(snap.get("cash_available"))
+    sim_cap = _num(cfg.get("sim_capital"))
+    sim_on = bool(sim_cap and sim_cap > 0)
     row = {
         "v": SCHEMA_VERSION, "day": today,
         "recorded_at": datetime.now(CN).strftime("%Y-%m-%dT%H:%M:%S+08:00"),
@@ -1142,6 +1172,8 @@ def record_portfolio_daily(now: datetime | None = None, cfg: dict | None = None)
         "asof": str(snap.get("asof") or ""),
         "age_days": snap.get("age_days"),
         "check": str(snap.get("check") or ""),
+        "sim_capital": round(sim_cap, 2) if sim_on else None,
+        "cash_basis": "sim" if sim_on else ("snapshot" if snap else "none"),
         "open_collateral_self": None, "n_open": None,
         "na_reason": "" if snap else "no_account_snapshot",
         "na_reason_position": "research_recorder_no_position",
@@ -1255,6 +1287,21 @@ def settle_now() -> dict:
     return settle_outcomes()
 
 
+def _cash_basis_info(cfg: dict | None = None, snap: dict | None = None) -> dict:
+    """资金基准摘要（§33.87.14）：让「门用的是哪个数」在状态接口里可见。"""
+    cfg = cfg or forward_config()
+    sim_cap = _num(cfg.get("sim_capital"))
+    sim_on = bool(sim_cap and sim_cap > 0)
+    real = _num((snap or {}).get("cash_available"))
+    return {
+        "sim_capital": round(sim_cap, 2) if sim_on else None,
+        "gate_src": "sim" if sim_on else ("snapshot" if real is not None else "none"),
+        "real_available": None if real is None else round(real, 2),
+        "note": ("研究口径以模拟池为资金门输入，真实资金仅并列记录（不参与判定）"
+                 if sim_on else "模拟池已关闭：资金门只认真实账户快照"),
+    }
+
+
 def files_summary() -> dict:
     """三个研究文件的覆盖情况（页面/诊断/验收用）。"""
     def _info(p: Path, rows: list[dict], key: str = "observation_id") -> dict:
@@ -1282,6 +1329,7 @@ def files_summary() -> dict:
         "account": {
             "rows": len(acct.load_snapshots()), "latest": cash or {},
         },
+        "cash_basis": _cash_basis_info(forward_config(), cash),
         "by_state": {s: sum(1 for r in st if r.get("state") == s)
                      for s in ("U", "D", "R", "None")},
         "by_action": {
