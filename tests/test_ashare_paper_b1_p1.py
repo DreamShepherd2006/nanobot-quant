@@ -174,3 +174,74 @@ def test_snapshot_exposes_fee_basis_and_mult_default():
     assert snap["fee_open"] == pytest.approx(0.0)
     assert snap["fee_close"] == pytest.approx(1.70)
     assert snap["mult_default"] == 10_000
+
+
+# ── ④ 配置/账本费用口径迁移（2026-11-30 线上实测补洞） ────────────
+#
+# 背景：P1 把默认费用改成实测 0.00 / 1.70，但空间里的 `ashare_paper/config.json`
+# 是 P1 之前写的（裸 `fee_open=1.20`、无 `fee_basis`），而 `_normalize` 是
+# 「持久化 params 覆盖默认」⇒ 1.20 顶回去，候选表与实时账本仍按 1.20 记账，
+# 与回放（0.00）两套口径。修法 = 费用只由 `fee_basis` 派生，且账本无成交时对齐。
+
+
+def test_normalize_ignores_legacy_raw_fee_values():
+    from nanobot_quant.ashare import paper_runner as pr
+
+    cfg = pr.default_config()
+    cfg["params"] = {k: v for k, v in cfg["params"].items() if k != "fee_basis"}
+    cfg["params"]["fee_open"] = 1.20          # 旧假设值残留
+    cfg["params"]["fee_close"] = 1.70
+    out = pr._normalize(cfg)
+    assert out["params"]["fee_basis"] == FEE_BASIS_MEASURED
+    assert out["params"]["fee_open"] == pytest.approx(0.0)
+    assert out["params"]["fee_close"] == pytest.approx(1.70)
+
+
+def test_normalize_derives_fee_from_basis_not_raw_numbers():
+    from nanobot_quant.ashare import paper_runner as pr
+
+    cfg = pr.default_config()
+    cfg["params"]["fee_basis"] = FEE_BASIS_CONSERVATIVE
+    cfg["params"]["fee_open"] = 9.99           # 与基准矛盾 → 以基准为准
+    cfg["params"]["fee_close"] = 9.99
+    out = pr._normalize(cfg)
+    assert out["params"]["fee_basis"] == FEE_BASIS_CONSERVATIVE
+    assert out["params"]["fee_open"] == pytest.approx(FEE_OPEN_CONSERVATIVE)
+    assert out["params"]["fee_close"] == pytest.approx(FEE_CLOSE_CONSERVATIVE)
+
+
+def test_normalize_rejects_unknown_fee_basis():
+    from nanobot_quant.ashare import paper_runner as pr
+
+    cfg = pr.default_config()
+    cfg["params"]["fee_basis"] = "whatever"
+    with pytest.raises(ValueError):
+        pr._normalize(cfg)
+
+
+def test_sync_ledger_fees_adopts_params_when_no_fills():
+    from nanobot_quant.ashare import paper_runner as pr
+
+    led = _ledger(fee_open=FEE_OPEN_CONSERVATIVE, fee_close=FEE_CLOSE_CONSERVATIVE,
+                  fee_basis=FEE_BASIS_LEGACY)
+    assert pr.sync_ledger_fees(led, PaperParams(), log=False) is True
+    assert led.fee_basis == FEE_BASIS_MEASURED
+    assert led.fee_open == pytest.approx(0.0)
+
+
+def test_sync_ledger_fees_keeps_ledger_caliber_when_fills_exist():
+    """已有成交的账本不得回改费用 —— 否则同账内混口径、合计与现金对不上。"""
+    from nanobot_quant.ashare import paper_runner as pr
+
+    led = _ledger(fee_open=FEE_OPEN_CONSERVATIVE, fee_close=FEE_CLOSE_CONSERVATIVE,
+                  fee_basis=FEE_BASIS_LEGACY)
+    led.fills.append({"action": "sell_open", "code": "X", "fee": 1.2})
+    assert pr.sync_ledger_fees(led, PaperParams(), log=False) is False
+    assert led.fee_open == pytest.approx(FEE_OPEN_CONSERVATIVE)
+    assert led.fee_basis == FEE_BASIS_LEGACY
+
+
+def test_sync_ledger_fees_noop_when_already_aligned():
+    from nanobot_quant.ashare import paper_runner as pr
+
+    assert pr.sync_ledger_fees(_ledger(), PaperParams(), log=False) is False

@@ -168,7 +168,28 @@ def _normalize(cfg: dict | None) -> dict:
     out["second_arm"] = bool(raw_second)
 
     raw_params = cfg.get("params") if isinstance(cfg.get("params"), dict) else {}
-    merged = {**default_params(), **{k: v for k, v in raw_params.items() if k in PARAM_FIELDS}}
+    # 费用口径单一来源：fee_open / fee_close 一律由 fee_basis 派生，绝不沿用 config
+    # 里的裸费用数值。旧 config（P1 之前写入、无 fee_basis 键）里的 fee_open=1.20 属
+    # 历史假设值，读取时忽略并用实测基准重算 —— 否则它会一直顶掉新默认值，让候选表
+    # 与实时账本按 1.20 记账（2026-11-30 线上实测：回放 0.00 / 候选表 1.20 两套口径）。
+    overrides = {k: v for k, v in raw_params.items()
+                 if k in PARAM_FIELDS and k not in ("fee_open", "fee_close")}
+    merged = {**default_params(), **overrides}
+    try:
+        basis = str(merged.get("fee_basis") or pl.FEE_BASIS_MEASURED)
+        fee_open, fee_close = pl.fees_for_basis(basis)
+    except ValueError as e:
+        raise ValueError(f"费用基准非法: {e}")
+    merged["fee_basis"] = basis
+    merged["fee_open"] = fee_open
+    merged["fee_close"] = fee_close
+    if "fee_basis" not in raw_params and any(
+            raw_params.get(k) not in (None, v)
+            for k, v in (("fee_open", fee_open), ("fee_close", fee_close))):
+        print(f"{LOG_PREFIX} 费用口径迁移：config 无 fee_basis，忽略历史裸费用值"
+              f"（fee_open={raw_params.get('fee_open')}, "
+              f"fee_close={raw_params.get('fee_close')}）→ {basis}"
+              f"（{fee_open}/{fee_close}）", flush=True)
     try:
         params = ps.PaperParams(**merged)
     except TypeError as e:      # noqa: BLE001
@@ -245,6 +266,42 @@ def ledger_of(state: dict) -> pl.PaperLedger:
     return pl.PaperLedger.from_state(state.get("ledger"))
 
 
+def sync_ledger_fees(led: pl.PaperLedger, params, log: bool = True) -> bool:
+    """把账本费用口径对齐到参数（单一来源 = ``params.fee_basis``）。
+
+    规则（durable）：**同一本账内不得混口径** ——
+
+    * 账本还没产生过成交（``fills`` 为空）且口径与参数不一致（含旧状态里残留的
+      ``fee_open=1.20``）⇒ 直接采用参数口径（旧值只是历史假设，没有成交按它记过账）；
+    * 已经记过成交 ⇒ 保持账本自身口径（历史成交按旧费算过，回改会让合计/现金对不上），
+      只留一行 DIAG 说明「账本口径 ≠ 参数口径」，由报表并列展示。
+
+    返回是否改写了账本口径。
+    """
+    try:
+        want_open = float(getattr(params, "fee_open"))
+        want_close = float(getattr(params, "fee_close"))
+        want_basis = str(getattr(params, "fee_basis"))
+    except (AttributeError, TypeError, ValueError):
+        return False
+    same = (abs(float(led.fee_open) - want_open) < 1e-9
+            and abs(float(led.fee_close) - want_close) < 1e-9
+            and str(led.fee_basis) == want_basis)
+    if same:
+        return False
+    if not led.fills:
+        led.fee_open, led.fee_close, led.fee_basis = want_open, want_close, want_basis
+        if log:
+            print(f"{LOG_PREFIX} 费用口径对齐（账本无成交）：{want_basis} "
+                  f"fee_open={want_open} fee_close={want_close}", flush=True)
+        return True
+    if log:
+        print(f"{LOG_PREFIX} 账本费用口径与参数不同（已有 {len(led.fills)} 笔成交，"
+              f"保持账本口径）: 账本 {led.fee_basis} {led.fee_open}/{led.fee_close}"
+              f" ≠ 参数 {want_basis} {want_open}/{want_close}", flush=True)
+    return False
+
+
 def _ensure_arm(st: dict, arm: str) -> tuple[dict, dict]:
     """取某臂的 ``(ledger_state, meta)``；臂 B 首次启用时按当前初始资金惰性创建。
 
@@ -286,11 +343,21 @@ def _store_arm(st: dict, arm: str, led: pl.PaperLedger, meta: dict) -> None:
 def _arm_view(st: dict, arm: str, cfg: dict) -> pl.PaperLedger:
     """只读视角（**不写回** state）；臂 B 未创建时给一个空账本。"""
     try:
+        led = None
         if arm == ps.ARM_A:
-            return pl.PaperLedger.from_state(st.get("ledger"))
-        b = st.get("arm_b") if isinstance(st.get("arm_b"), dict) else {}
-        if isinstance(b.get("ledger"), dict):
-            return pl.PaperLedger.from_state(b.get("ledger"))
+            led = pl.PaperLedger.from_state(st.get("ledger"))
+        else:
+            b = st.get("arm_b") if isinstance(st.get("arm_b"), dict) else {}
+            if isinstance(b.get("ledger"), dict):
+                led = pl.PaperLedger.from_state(b.get("ledger"))
+        if led is not None:
+            # 展示视角也要用同一套费用口径（否则页面显示 1.20、实际按 0.00 记账，
+            # 又是一次「展示与执行两套」）；页面轮询频繁，这里不刷日志。
+            try:
+                sync_ledger_fees(led, ps.PaperParams(**cfg["params"]), log=False)
+            except (KeyError, TypeError, ValueError):
+                pass
+            return led
     except Exception:      # noqa: BLE001 — 状态坏了页面也要能打开
         pass
     return pl.PaperLedger(initial_cash=float(cfg.get("initial_cash") or DEFAULT_INITIAL_CASH))
@@ -430,6 +497,7 @@ class PaperRunner(LiveRunnerBase):
         for arm in arms:
             lstate, meta = _ensure_arm(st, arm)
             led = pl.PaperLedger.from_state(lstate)
+            sync_ledger_fees(led, params)
             r = self._run_arm(arm, led, meta, params, frames, spots,
                               qcache, chains, today, after_close, ts)
             _store_arm(st, arm, led, meta)

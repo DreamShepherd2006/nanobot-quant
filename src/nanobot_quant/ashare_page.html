@@ -782,7 +782,21 @@ function renderReplayResult(p) {
     h += '<div class="hint" style="margin-top:8px">臂 ' + k + ' · ' + (a.label || '')
       + ' · 成交 ' + a.fills + ' 笔（平仓 ' + a.closes + '，胜 ' + a.wins + '）'
       + ' · 担保占用 ' + rpMoney(a.collateral_locked) + ' · 现金 ' + rpMoney(a.available_cash)
+      + ' · 费用 ' + (a.fee_basis || '—') + '（开 ' + Number(a.fee_open || 0).toFixed(2)
+      + ' / 平 ' + Number(a.fee_close || 0).toFixed(2) + ' 元/张）'
       + ' · 一致性 ' + (cons.ok ? '✅' : '❌') + '</div>';
+    const cyc = a.cycle || {};
+    if (cyc.observed_days !== undefined) {
+      const hd = cyc.holding_days || {}, rg = cyc.reopen_gap_days || {};
+      const basis = cyc.basis === 'trading' ? '交易日' : '自然日';
+      const num = v => (v === null || v === undefined) ? '—' : Number(v).toFixed(2);
+      h += '<div class="hint">循环效率（' + basis + '基准 · 观测 ' + (cyc.observed_days || 0) + ' 天）'
+        + '：持有中位 ' + num(hd.median) + ' 天（n=' + (hd.n || 0) + '，均值 ' + num(hd.mean)
+        + '，最长 ' + num(hd.max) + '）'
+        + ' · 担保占用 ' + rpMoney(cyc.collateral_days) + ' 元·天'
+        + ' · 空仓 ' + (cyc.idle_days || 0) + ' 天'
+        + ' · 重开间隔中位 ' + num(rg.median) + ' 天（n=' + (rg.n || 0) + '）</div>';
+    }
     h += rpFillsTable(a.fills_detail, 20);
   });
   $('rp-result').innerHTML = h;
