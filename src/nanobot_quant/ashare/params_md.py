@@ -65,15 +65,20 @@ PARAM_GROUPS: list[tuple[str, list[tuple[str, str]]]] = [
         ("force_close_dte", "DTE 强平阈值（天）"),
     ]),
     ("费用", [
+        ("fee_basis", "费用口径"),
         ("fee_open", "开仓手续费（元/张）"),
-        ("mult", "合约面值（份/张）"),
+        ("fee_close", "平仓手续费（元/张）"),
+        ("mult", "合约面值（份/张，510500=10180）"),
     ]),
 ]
 
 NOTES = [
     "资金占用按 **100% 全损担保**（行权价 × 面值 × 张数），不按平台 7–12% 保证金——否则资金效率虚高。",
     "成交价 **盘口优先、bar 近似兜底**（取不到真实 bid/ask 才回退「bar 收盘 ± 1 tick」）。",
-    f"手续费：卖出开仓 **{pl.FEE_OPEN_PER_CONTRACT} 元/张**、买入平仓 **{pl.FEE_CLOSE_PER_CONTRACT} 元/张**。",
+    f"手续费（实测口径 `measured`）：卖出开仓 **{pl.FEE_OPEN_MEASURED:.2f} 元/张**、买入平仓 "
+    f"**{pl.FEE_CLOSE_MEASURED:.2f} 元/张**（往返 {pl.FEE_OPEN_MEASURED + pl.FEE_CLOSE_MEASURED:.2f}）；"
+    f"保守档 `published_conservative` = {pl.FEE_OPEN_CONSERVATIVE:.2f}/{pl.FEE_CLOSE_CONSERVATIVE:.2f}，"
+    "两档不得相减或互相替代。",
     "出场主路径 = **DTE 强平**（宁可少赚不接货）；到期接货仅为兜底，与「不设止损」铁律一致（浮亏不主动平）。",
     "IV 口径：**中价 + put-call parity 隐含远期 F** 自算，不用新浪行内 IV、也不用现货 spot；HV 用日线收盘（禁用 1m RV）。",
     "定位：模拟账本（不接券商），不与实盘持仓对齐，也不作实盘验收证据。",

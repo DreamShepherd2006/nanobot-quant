@@ -211,7 +211,7 @@ def register_ashare_routes(app, gatekeeper) -> None:
 
     @app.get("/config/ashare/chain")
     async def _chain(request: Request):
-        """实时期权链（parity 远期 + 自算 IV）+ 当前 30d 常熟 IV。
+        """实时期权链（parity 远期 + 自算 IV）+ 当前 30d 常数期限 IV。
 
         ``?symbol=510050.SH``（限池内标的）``&expiry=20261223``（缺省=最近到期）
         ``&band=12``（虚值带，3–30）``&force=1``（绕过 15s 缓存）。

@@ -76,13 +76,13 @@ def test_candidate_round_trip_and_breakeven_fields():
                                underlying="510050.SH")
     assert len(out["rows"]) == 1
     r = out["rows"][0]
-    # 净权利金 = 300 − 1.2；担保额 = 27000；收益率分母是担保额
-    assert r["net_premium"] == pytest.approx(298.8)
+    # 净权利金 = 300 − 往返费 1.70（实测 0.00 开 + 1.70 平）；担保额 = 27000
+    assert r["net_premium"] == pytest.approx(298.3)
     assert r["collateral"] == pytest.approx(27000)
-    assert r["net_yield_pct"] == pytest.approx(298.8 / 27000 * 100, abs=1e-3)
+    assert r["net_yield_pct"] == pytest.approx(298.3 / 27000 * 100, abs=1e-3)
     assert r["annual_pct"] == pytest.approx(r["net_yield_pct"] * 365 / 20, rel=1e-6)
-    # 往返后 = 再扣平仓费 1.7 + 1 tick
-    assert r["round_trip_pct"] == pytest.approx((298.8 - 2.7) / 27000 * 100, abs=1e-6)
+    # 往返后 = 再扣 1 tick 滲点（手续费已在净权利金里扣过，不重复）
+    assert r["round_trip_pct"] == pytest.approx((298.3 - 1.0) / 27000 * 100, abs=1e-6)
     # 打平回落 = 往返成本 ÷ 开仓权利金
     assert r["breakeven_drop_pct"] == pytest.approx(2.7 / 300 * 100, abs=1e-6)
     assert r["pick"] is True
@@ -207,7 +207,8 @@ def test_params_snapshot_exposes_effective_values():
     p = out["params"]
     assert p["min_dte"] == 6 and p["max_dte"] == 35
     assert p["min_distance_pct"] == 6.5
-    assert p["fee_open"] == 1.2 and p["fee_close"] == 1.7
+    assert p["fee_open"] == 0.0 and p["fee_close"] == 1.70
+    assert p["fee_basis"] == "measured" and p["fee_round_trip"] == pytest.approx(1.70)
     assert p["mult"] == 10000
 
 

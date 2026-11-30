@@ -166,7 +166,7 @@
     <div class="hint">
       <b>链</b>：新浪实时盘口 + put-call parity 隐含远期 F 自算 IV（<b>不用</b>新浪 IV 字段 —— 实测失真且方向不一）；报价单位元/份，1 张 = 报价 × 10,000。<br>
       <b>候选</b>：选档规则与模拟账本同一份（DTE 窗口 → 虚值门槛 → 净权利金>0 → 按净收益率排序）；★ 行是自动线此刻会选的那张，可能落在别的到期档（表下会提示）。<br>
-      <b>分位</b>：QMT 历史 1m 自算，样本<b>按交易日计</b>（分钟高度自相关，不能当独立样本）；30d 常熟 IV = 相邻到期线性插值，<b>不外推</b>。<br>
+      <b>分位</b>：QMT 历史 1m 自算，样本<b>按交易日计</b>（分钟高度自相关，不能当独立样本）；30d 常数期限 IV = 相邻到期线性插值，<b>不外推</b>。<br>
       现役月默认最近到期；休市时链显示上次快照（不重拉），分位不受影响。
     </div>
   </div>
@@ -782,7 +782,21 @@ function renderReplayResult(p) {
     h += '<div class="hint" style="margin-top:8px">臂 ' + k + ' · ' + (a.label || '')
       + ' · 成交 ' + a.fills + ' 笔（平仓 ' + a.closes + '，胜 ' + a.wins + '）'
       + ' · 担保占用 ' + rpMoney(a.collateral_locked) + ' · 现金 ' + rpMoney(a.available_cash)
+      + ' · 费用 ' + (a.fee_basis || '—') + '（开 ' + Number(a.fee_open || 0).toFixed(2)
+      + ' / 平 ' + Number(a.fee_close || 0).toFixed(2) + ' 元/张）'
       + ' · 一致性 ' + (cons.ok ? '✅' : '❌') + '</div>';
+    const cyc = a.cycle || {};
+    if (cyc.observed_days !== undefined) {
+      const hd = cyc.holding_days || {}, rg = cyc.reopen_gap_days || {};
+      const basis = cyc.basis === 'trading' ? '交易日' : '自然日';
+      const num = v => (v === null || v === undefined) ? '—' : Number(v).toFixed(2);
+      h += '<div class="hint">循环效率（' + basis + '基准 · 观测 ' + (cyc.observed_days || 0) + ' 天）'
+        + '：持有中位 ' + num(hd.median) + ' 天（n=' + (hd.n || 0) + '，均值 ' + num(hd.mean)
+        + '，最长 ' + num(hd.max) + '）'
+        + ' · 担保占用 ' + rpMoney(cyc.collateral_days) + ' 元·天'
+        + ' · 空仓 ' + (cyc.idle_days || 0) + ' 天'
+        + ' · 重开间隔中位 ' + num(rg.median) + ' 天（n=' + (rg.n || 0) + '）</div>';
+    }
     h += rpFillsTable(a.fills_detail, 20);
   });
   $('rp-result').innerHTML = h;
@@ -797,7 +811,7 @@ async function loadReplayResult(rid) {
   }
 }
 
-function rpFillHistory(list) {
+function rpFillHistory(list, preferId) {
   const sel = $('rp-history');
   if (!sel) return;
   const prev = sel.value;
@@ -810,14 +824,18 @@ function rpFillHistory(list) {
       + ' · ' + Object.keys(arms).map(k => k + ' ' + rpPct(arms[k].return_pct)).join(' / ');
     sel.appendChild(o);
   });
-  if (prev && Array.from(sel.options).some(o => o.value === prev)) sel.value = prev;
+  // 优先保用户当前选择；无选择（首次进入/该 id 已滚出最近 10 次）时选中当前 run，
+  // 否则下拉一直停在「—」、跟下方结果区对不上（2026-11-30 用户实测反馈）。
+  const has = (id) => !!id && Array.from(sel.options).some(o => o.value === id);
+  if (has(prev)) sel.value = prev;
+  else if (has(preferId)) sel.value = preferId;
 }
 
 async function pollReplay() {
   const pg = $('rp-progress');
   try {
     const j = await api('/config/ashare/paper/replay/state');
-    rpFillHistory(j.results || []);
+    rpFillHistory(j.results || [], j.run_id || rpS.shown);
     if (j.running) {
       const pct = j.total ? Math.floor(j.done * 100 / j.total) : 0;
       pg.innerHTML = '⏳ ' + (j.stage || '') + (j.arm ? ' · 臂 ' + j.arm : '')
@@ -898,7 +916,7 @@ function renderChainKpi(j) {
     `现货 <b>${fmtPx(j.spot)}</b>`,
     `隐含远期 F（${j.expiry || '—'}）<b>${fmtPx(ex.forward)}</b>`,
     `ATM IV call <b>${iv(ex.atm_iv_c)}</b> / put <b>${iv(ex.atm_iv_p)}</b>`,
-    `30d 常熟 IV（实时插值）<b>${iv(lv.iv)}</b> ${pctTxt}`,
+    `30d 常数期限 IV（实时插值）<b>${iv(lv.iv)}</b> ${pctTxt}`,
     lv.legs && lv.legs.length ? `腿：${lv.legs.map(x => `${x.expiry.slice(4)} ${x.dte.toFixed(0)}D ${(x.iv * 100).toFixed(1)}%`).join(' · ')}` : '',
   ].filter(Boolean).join('　');
   $('oc-meta').innerHTML = `数据 ${j.asof || '—'}`
@@ -945,8 +963,8 @@ function renderChainTable(j) {
 }
 
 // 🎯 卖出候选：选档规则与模拟账本同一份（后端 rank_puts），这里只负责渲染。
-// 列的含义：「净收益率」= 账本口径（只扣开仓费），排序用它；「往返后」再扣平仓费
-// + 1 tick 价差，仅作展示；「打平回落」= 往返成本 ÷ 开仓权利金。
+// 列的含义：「净收益率」= 账本口径（扣往返费 = 开仓费 + 平仓费），排序用它；
+// 「往返后」再扣 1 tick 价差，仅作展示；「打平回落」= 往返成本 ÷ 开仓权利金。
 function renderCand(j) {
   const box = $('oc-cand');
   if (!box) return;
@@ -1007,9 +1025,9 @@ function renderCand(j) {
       + '<td>' + armTxt(r.arms) + '</td></tr>';
   });
   html += '</tbody></table></div>' + otherExp
-    + '<div class="hint" style="margin-top:4px">净收益率（排序依据）= (买价×10000 − 开仓费) ÷ 担保额；'
-    + '往返后再扣平仓费 1.7 + 1 tick 价差；虚值% 按现货算（与 ≥ 门槛同源）；'
-    + '<b>ATM分位</b> = 该到期档 ATM put IV（|Δ| 最小那张）在同 DTE 桶历史样本中的分位，'
+    + '<div class="hint" style="margin-top:4px">净收益率（排序依据）= (买价×10000 − 往返费) ÷ 担保额；'
+    + '往返后再扣 1 tick 价差；虚值% 按现货算（与 ≥ 门槛同源）；'
+    + '<b>ATM分位</b> = 该到期档 ATM put IV（行权价最接近现货那张）在同 DTE 桶历史样本中的分位，'
     + '同到期的各档同值 —— 不用单张合约的 IV 比（深虚值因 skew 恒落在高位），'
     + '「—」= 该桶暂无样本（数据缺口，不是 0）；<b>≈</b> = 该桶只有分位数、缺日代表值，'
     + '按 p5/p25/p50/p75/p95 线性插值近似（同档同值的近似，不是精确分位）。'
@@ -1045,7 +1063,7 @@ function renderIvPanel(j) {
   }
   const iv = (v) => (v === null || v === undefined) ? '—' : (Number(v) * 100).toFixed(2) + '%';
   const cm = j.cm30 || {};
-  let html = `<div class="stat">30d 常熟 IV：p5 <b>${iv(cm.p5)}</b>　 p50 <b>${iv(cm.p50)}</b>　 p95 <b>${iv(cm.p95)}</b>`
+  let html = `<div class="stat">30d 常数期限 IV：p5 <b>${iv(cm.p5)}</b>　 p50 <b>${iv(cm.p50)}</b>　 p95 <b>${iv(cm.p95)}</b>`
     + `　 样本 <b>${cm.days || 0}</b> 个交易日（截至 ${cm.last_day || '—'}）</div>`;
   html += '<table><thead><tr><th class="l">DTE 桶</th><th>交易日</th><th>分钟点</th>'
     + '<th>p5</th><th>p25</th><th>p50</th><th>p75</th><th>p95</th><th>当前</th></tr></thead><tbody>';

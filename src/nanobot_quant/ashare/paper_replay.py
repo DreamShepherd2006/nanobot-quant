@@ -325,7 +325,12 @@ def run(etf: pd.DataFrame, contracts: dict[str, dict],
         initial: float, params: PaperParams, arm: str = "A",
         progress=None) -> dict:
     led = PaperLedger(initial_cash=initial, mult=params.mult,
-                      fee_open=params.fee_open)
+                      fee_open=params.fee_open, fee_close=params.fee_close,
+                      fee_basis=params.fee_basis,
+                      mult_by_code={c: int(m.get("mult") or params.mult)
+                                    for c, m in contracts.items()},
+                      mult_source_by_code={c: "contracts_snapshot"
+                                           for c in contracts})
     puts = {c: m for c, m in contracts.items() if m["type"] == "P" and c in closes}
     if not puts:
         raise ValueError("合约表里没有可用的 put（检查 contracts 的 type 列与分片覆盖）")
@@ -419,6 +424,8 @@ def run(etf: pd.DataFrame, contracts: dict[str, dict],
                     r = led.sell_open(code=pick["code"], underlying=underlying,
                                       strike=pick["strike"], expiry=pick["expiry"],
                                       qty=1, bar_close=float(pick["bid"]), ts=ts,
+                                      mult=int(pick.get("mult") or params.mult),
+                                      mult_source="contracts_snapshot",
                                       reason=f"buy9 setup={int(row['buy_setup_count'])}")
                     if r["ok"]:
                         stats["sell_open"] += 1
@@ -431,8 +438,11 @@ def run(etf: pd.DataFrame, contracts: dict[str, dict],
             snap = led.snapshot()
             daily.append({"date": today.isoformat(), "equity": snap["equity"],
                           "cash": snap["cash"], "open": len(led.shorts)})
+            led.record_day(today.isoformat())      # 循环效率统计的日级快照
 
-    return {"ledger": led, "stats": dict(stats), "daily": daily}
+    trading_days = [d["date"] for d in daily]
+    return {"ledger": led, "stats": dict(stats), "daily": daily,
+            "cycle": led.cycle_stats(trading_days=trading_days)}
 
 
 def _summary(res: dict, params: PaperParams, arm: str = ARM_A,
@@ -453,6 +463,8 @@ def _summary(res: dict, params: PaperParams, arm: str = ARM_A,
         f"- 期末净值：{snap['equity']:,.2f} 元（{snap['return_pct']:+.4f}%）",
         f"- 已实现：{snap['realized']:,.2f} 元 · 未实现：{snap['unrealized']:,.2f} 元",
         f"- 担保占用：{snap['collateral_locked']:,.2f} 元 · 可用现金：{snap['available_cash']:,.2f} 元",
+        f"- 费用口径：{snap['fee_basis']}（卖开 {snap['fee_open']:.2f} / "
+        f"买平 {snap['fee_close']:.2f} 元/张）",
         f"- 净值一致性自检：{'✅ 通过' if cons['ok'] else '❌ 不符'}"
         f"（{cons['equity_minus_initial']:+.2f} vs {cons['realized_plus_unrealized']:+.2f}）",
         "",
@@ -488,6 +500,26 @@ def _summary(res: dict, params: PaperParams, arm: str = ARM_A,
     if assigns:
         lines.append(f"- 接货合计：{sum(f['assign_cost'] for f in assigns):,.2f} 元的 ETF")
         lines.append("")
+    cyc = res.get("cycle") or {}
+    if cyc:
+        def _n(v) -> str:
+            return "—" if v is None else f"{float(v):.2f}"
+
+        hd = cyc.get("holding_days") or {}
+        rg = cyc.get("reopen_gap_days") or {}
+        basis = "交易日" if cyc.get("basis") == "trading" else "自然日"
+        lines += [
+            "### 循环效率",
+            "",
+            f"- 观测日数：{cyc.get('observed_days', 0)} 天（天数基准：{basis}）",
+            f"- 持有天数：n={hd.get('n', 0)} · 中位 {_n(hd.get('median'))} · "
+            f"均值 {_n(hd.get('mean'))} · 最长 {_n(hd.get('max'))}",
+            f"- 担保占用·天：{float(cyc.get('collateral_days') or 0):,.2f} 元·天",
+            f"- 空仓日：{cyc.get('idle_days', 0)} 天（只数交易日，不含休市）",
+            f"- 重开间隔：n={rg.get('n', 0)} · 中位 {_n(rg.get('median'))} · "
+            f"均值 {_n(rg.get('mean'))}",
+            "",
+        ]
     lines += ["### 成交明细（前 20 条）", "",
               "| 时间 | 动作 | 合约 | 行权价 | 张数 | 价 | 已实现 | 原因 |",
               "|:--|:--|:--|--:|--:|--:|--:|:--|"]
@@ -535,9 +567,13 @@ def _arm_row(arm: str, res: dict) -> dict:
         "closes": len(closes),
         "wins": len(wins),
         "win_rate": (len(wins) / len(closes) * 100.0) if closes else 0.0,
+        "fee_basis": snap["fee_basis"],
+        "fee_open": snap["fee_open"],
+        "fee_close": snap["fee_close"],
         "stats": res["stats"],
         "consistency": led.check_consistency(),
         "daily": res["daily"],
+        "cycle": res.get("cycle") or {},
         "shorts": [s.to_dict() for s in led.shorts.values()],
         "fills_detail": list(led.fills),
     }

@@ -162,6 +162,29 @@ def test_run_replay_both_arms_end_to_end(dataset):
     assert "load_etf" in seen and "replay" in seen
 
 
+def test_replay_report_and_payload_expose_cycle_and_fee(dataset):
+    """循环效率四指标与费用口径必须同时出现在报告与载荷里（不只看 JSON 字段）。
+
+    2026-11-30：四指标原先只算不用 —— JSON 有 ``cycle``、报告与页面都没渲染，
+    验收时「看不到」等同没做。这里锁两边出口。
+    """
+    p = _run(dataset, arms="a")
+    a = p["arms"]["A"]
+    # 载荷：费用口径 + 循环效率
+    assert a["fee_basis"] == "measured"
+    assert a["fee_open"] == pytest.approx(0.0)
+    assert a["fee_close"] == pytest.approx(1.70)
+    cyc = a["cycle"]
+    for k in ("holding_days", "collateral_days", "idle_days", "reopen_gap_days"):
+        assert k in cyc, f"cycle 缺 {k}"
+    assert "basis" in cyc and "observed_days" in cyc
+    # 报告：同一份口径也要写进 markdown
+    assert "### 循环效率" in p["markdown"]
+    assert "担保占用·天" in p["markdown"]
+    assert "空仓日" in p["markdown"]
+    assert "费用口径：measured" in p["markdown"]
+
+
 def test_run_replay_slice_reduces_bars(dataset):
     full = _run(dataset, arms="a")
     half = _run(dataset, arms="a", start="2026-10-01", end="2026-10-01")
