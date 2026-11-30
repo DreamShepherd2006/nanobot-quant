@@ -36,6 +36,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import threading
 from dataclasses import fields as dc_fields
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -121,6 +122,11 @@ def _pool_codes() -> list[str]:
     return [code for code, _ in tape.POOL_UNDERLYINGS]
 
 
+# 费用口径一次性迁移的进程内去重（避免并发请求重复写盘 + 重复打日志）。
+_MIGRATE_LOCK = threading.Lock()
+_MIGRATED: set[str] = set()
+
+
 def _normalize(cfg: dict | None) -> dict:
     """校验 + 夹取。非法值 fail-closed 报错（不静默回默认）。"""
     base = default_config()
@@ -183,13 +189,6 @@ def _normalize(cfg: dict | None) -> dict:
     merged["fee_basis"] = basis
     merged["fee_open"] = fee_open
     merged["fee_close"] = fee_close
-    if "fee_basis" not in raw_params and any(
-            raw_params.get(k) not in (None, v)
-            for k, v in (("fee_open", fee_open), ("fee_close", fee_close))):
-        print(f"{LOG_PREFIX} 费用口径迁移：config 无 fee_basis，忽略历史裸费用值"
-              f"（fee_open={raw_params.get('fee_open')}, "
-              f"fee_close={raw_params.get('fee_close')}）→ {basis}"
-              f"（{fee_open}/{fee_close}）", flush=True)
     try:
         params = ps.PaperParams(**merged)
     except TypeError as e:      # noqa: BLE001
@@ -198,16 +197,48 @@ def _normalize(cfg: dict | None) -> dict:
     return out
 
 
+def _migrate_fee_basis_once(path: Path, raw: dict, cfg: dict) -> None:
+    """旧 config（P1 之前、无 ``fee_basis``）一次性落盘迁移。
+
+    只在 ``_normalize`` 的内存结果上修正是不够的 —— 文件里永远没有
+    ``fee_basis``，每次页面轮询 / 每轮回放都会重判一次、重打一行日志
+    （2026-11-30 线上实测：同一条「费用口径迁移」日志按请求持续刷屏）。
+    这里把规范化结果写回文件，之后读到自带 ``fee_basis`` 的配置就不再触发。
+    """
+    raw_params = raw.get("params") if isinstance(raw, dict) else None
+    if not isinstance(raw_params, dict) or "fee_basis" in raw_params:
+        return
+    key = str(path)
+    with _MIGRATE_LOCK:
+        if key in _MIGRATED:
+            return
+        _MIGRATED.add(key)
+    prm = cfg.get("params") or {}
+    try:
+        _atomic_write_json(path, cfg)
+    except Exception as e:      # noqa: BLE001 — 写失败保留内存修正，不阻塞页面
+        print(f"{LOG_PREFIX} 费用口径迁移写回失败（保留内存修正）: "
+              f"{type(e).__name__}: {e}", flush=True)
+        return
+    print(f"{LOG_PREFIX} 费用口径迁移：config 无 fee_basis，忽略历史裸费用值"
+          f"（fee_open={raw_params.get('fee_open')}, "
+          f"fee_close={raw_params.get('fee_close')}）→ {prm.get('fee_basis')}"
+          f"（{prm.get('fee_open')}/{prm.get('fee_close')}），已写回", flush=True)
+
+
 def load_config() -> dict:
     p = _cfg_path()
     if not p.exists():
         return default_config()
     try:
         with open(p, encoding="utf-8") as f:
-            return _normalize(json.load(f))
+            raw = json.load(f)
+        cfg = _normalize(raw)
     except Exception as e:      # noqa: BLE001 — 文件损坏不拖垮页面，回默认并留痕
         print(f"{LOG_PREFIX} 配置读取失败，回默认: {type(e).__name__}: {e}", flush=True)
         return default_config()
+    _migrate_fee_basis_once(p, raw, cfg)
+    return cfg
 
 
 def save_config(**kw) -> dict:
