@@ -63,6 +63,7 @@ PARAM_GROUPS: list[tuple[str, list[tuple[str, str]]]] = [
     ("出场", [
         ("take_profit_pct", "止盈（权利金回落 %）"),
         ("force_close_dte", "DTE 强平阈值（天）"),
+        ("hold_n_days", "固定持有（交易日，0=关）"),
     ]),
     ("费用", [
         ("fee_basis", "费用口径"),
