@@ -13,6 +13,11 @@
 - 出场：权利金回落到 ``take_profit_pct`` 即买回；``dte <= force_close_dte``
   一律强平（宁少赚不接货）；到期按结算价处理（ledger 那边做）。
 
+出场的**判定实现**已抽到 :mod:`nanobot_quant.ashare.exit_rules`（P1.5
+出口规则注册表）—— 本模块的 ``should_close`` / ``should_close_high9``
+只是「按臂取规则列表 + 构造上下文」的薄封装，保证账本、前向记录器、
+单测走的是同一份判定代码。
+
 净收益率分母是**担保额** ``strike × mult``（接货时真正占用的那笔钱），不是
 权利金本身 —— 口径错了排序就会挑到最贵的而不是最划算的。
 """
@@ -20,8 +25,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date
 
+from .exit_rules import (
+    ExitContext,
+    apply_exit_rules,
+    days_to_expiry,          # noqa: F401  re-export：保持历史导入路径可用
+    rules_for_arm,
+)
 from .paper_ledger import (
     FEE_BASIS_CONSERVATIVE,
     FEE_BASIS_MEASURED,
@@ -52,6 +63,7 @@ class PaperParams:
     # 出场
     take_profit_pct: float = 50.0    # 权利金回落 50% 买回
     force_close_dte: int = 5         # DTE <= 5 强平（赚权利金的标的：宁可少赚也不接货）
+    hold_n_days: int = 0             # 固定持有 N 个交易日买回；0 = 关（B1 基线不变）
     # 费用（双轨：实测 0.00/1.70；保守 1.20/1.70。选档用**往返**成本，不只用开仓费）
     fee_open: float = FEE_OPEN_MEASURED
     fee_close: float = FEE_CLOSE_MEASURED
@@ -79,16 +91,13 @@ class PaperParams:
                 f"min_dte({self.min_dte}) 必须大于 force_close_dte("
                 f"{self.force_close_dte})，否则开仓当根就会被 DTE 强平"
             )
+        if int(self.hold_n_days or 0) < 0:
+            raise ValueError(f"hold_n_days={self.hold_n_days} 非法，须 >= 0（0 = 关）")
 
 
-def days_to_expiry(expiry: str | date, today: date) -> int:
-    """剩余自然日。``expiry`` 支持 ``"YYYYMMDD"`` 与 ``date``。"""
-    if isinstance(expiry, date):
-        d = expiry
-    else:
-        s = str(expiry).strip()
-        d = datetime.strptime(s, "%Y%m%d").date()
-    return (d - today).days
+# ``days_to_expiry`` 的唯一实现在 exit_rules（上面 import + re-export）：
+# 历史调用方 ``from .paper_strategy import days_to_expiry`` 保持不变，
+# 但不得在这里再定义一份——两套天数计算必然漂移。
 
 
 def net_premium(bid: float, mult: int = DEFAULT_MULT,
@@ -171,25 +180,14 @@ def pick_put(chain: list[dict], spot: float, today: date,
 
 def should_close(short: dict, mark_px: float, today: date,
                  params: PaperParams | None = None) -> tuple[bool, str]:
-    """是否需要买回平仓。返回 ``(bool, reason)``；不需要时 reason 为空串。
+    """是否需要买回平仓（臂 A 规则：止盈 → DTE 强平）。**判定实现在 exit_rules**。
 
-    出场优先级：止盈 → DTE 强平。到期由 ledger 的 ``settle_expiry`` 接管，
-    这里不返回（到期日当天由调用方先判结算）。
+    到期由 ledger 的 ``settle_expiry`` 接管，这里不返回（到期日当天由调用
+    方先判结算）。
     """
     p = params or PaperParams()
-    entry_px = float(short.get("entry_px") or 0.0)
-    mark = float(mark_px or 0.0)
-    if entry_px > 0 and mark > 0:
-        drop_pct = (entry_px - mark) / entry_px * 100.0
-        if drop_pct >= p.take_profit_pct:
-            return True, f"take_profit: 权利金回落 {drop_pct:.1f}%"
-    try:
-        dte = days_to_expiry(str(short.get("expiry") or ""), today)
-    except ValueError:
-        return False, ""
-    if dte <= p.force_close_dte:
-        return True, f"dte_force: 剩余 {dte} 天 ≤ {p.force_close_dte}"
-    return False, ""
+    ctx = ExitContext.from_short(short, mark_px, today, p)
+    return apply_exit_rules(rules_for_arm(ARM_A), ctx)
 
 
 # ── 出场臂（PR 3/5：D 方案 A/B 对照） ──────────────────────
@@ -220,18 +218,10 @@ def should_close_high9(short: dict, mark_px: float, today: date,
     「有浮盈就走」的意图（D 方案回测口径为计数 ≥9）。
     """
     p = params or PaperParams()
-    entry_px = float(short.get("entry_px") or 0.0)
-    mark = float(mark_px or 0.0)
-    if int(sell_setup or 0) >= int(entry_count) and entry_px > 0 and 0 < mark < entry_px:
-        drop_pct = (entry_px - mark) / entry_px * 100.0
-        return True, f"high9_profit: 高9 + 浮盈 {drop_pct:.1f}%"
-    try:
-        dte = days_to_expiry(str(short.get("expiry") or ""), today)
-    except ValueError:
-        return False, ""
-    if dte <= p.force_close_dte:
-        return True, f"dte_force: 剩余 {dte} 天 ≤ {p.force_close_dte}"
-    return False, ""
+    ctx = ExitContext.from_short(short, mark_px, today, p,
+                                 sell_setup=int(sell_setup or 0),
+                                 entry_count=int(entry_count))
+    return apply_exit_rules(rules_for_arm(ARM_B), ctx)
 
 
 def is_expired(short: dict, today: date) -> bool:

@@ -72,6 +72,7 @@ from . import SIM_CAPITAL_BASELINE
 from . import account_snapshot as acct
 from . import option_chain as oc
 from . import tape
+from .exit_rules import entry_index, horizon_exit   # 固定持有期结算的唯一实现（与账本共享）
 from .td_panel import drop_unclosed, fetch_klines, tx_code
 
 CN = tape.CN
@@ -969,18 +970,16 @@ def settle_outcomes(now: datetime | None = None, cfg: dict | None = None) -> dic
                 daily_cache[sym] = []
                 res["errors"].append(f"{sym}:daily {type(e).__name__}: {e}")
         days = daily_cache[sym]
-        idx = next((i for i, b in enumerate(days) if b[0] == entry_day), None)
-        if idx is None:
+        # 固定持有期结算走 exit_rules.horizon_exit（账本侧 hold_n 规则同一语义）：
+        # no_entry = 日线未覆盖入场日，pending = 还没到第 horizon 个交易日或结算日
+        # 尚未过去，两者都只能等下一轮。
+        status, exit_idx, exit_day = horizon_exit(
+            days, entry_day, horizon, now.strftime("%Y%m%d"))
+        if status != "ok":
             res["waiting"] += 1
             continue
-        exit_idx = idx + horizon
-        if exit_idx >= len(days):
-            res["waiting"] += 1
-            continue
-        exit_day = days[exit_idx][0]
-        if exit_day >= now.strftime("%Y%m%d"):
-            res["waiting"] += 1
-            continue
+        exit_day = str(exit_day)
+        idx = entry_index(days, entry_day)     # 同一个入场日查找函数，不另写一份
 
         entry_spot = _num(srow.get("spot"))
         exit_spot = days[exit_idx][2]

@@ -193,6 +193,12 @@ def _normalize(cfg: dict | None) -> dict:
         params = ps.PaperParams(**merged)
     except TypeError as e:      # noqa: BLE001
         raise ValueError(f"规则参数非法: {e}")
+    if int(params.hold_n_days or 0) > 0:
+        # 实时账本按 1m bar 推进、没有「第 N 个交易日」的日历上下文；硬接会
+        # 在首轮出场判定抛 ValueError 把循环打挂。宁可保存时 fail-closed。
+        raise ValueError(
+            "实时账本暂不支持 hold_n_days（需逐日交易日计数，目前只在"
+            "历史回放 / 前向记录器侧生效）；请保持 0")
     out["params"] = {f.name: getattr(params, f.name) for f in dc_fields(ps.PaperParams)}
     return out
 
