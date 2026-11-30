@@ -320,6 +320,25 @@ def load_option_closes(opt_dirs, underlying: str,
 # ── 回放 ──────────────────────────────────────────────────
 
 
+def _chain_at(puts: dict[str, dict], closes: dict[str, pd.Series],
+              t: datetime) -> list[dict]:
+    """某一时刻的 put 链（``bid`` 用 1m close 代理）。
+
+    买入选档与日级「可成交」探针共用这一处构造 —— 两处各写一套必然漂移
+    （展示/度量与执行同源是本项目硬规矩）。
+    """
+    out: list[dict] = []
+    for code, m in puts.items():
+        s = closes.get(code)
+        px = s.get(t) if s is not None else None
+        if px is None or pd.isna(px) or px <= 0:
+            continue
+        out.append({"code": code, "underlying": m["underlying"],
+                    "strike": m["strike"], "expiry": m["expiry"],
+                    "bid": float(px)})
+    return out
+
+
 def run(etf: pd.DataFrame, contracts: dict[str, dict],
         closes: dict[str, pd.Series], *, underlying: str,
         initial: float, params: PaperParams, arm: str = "A",
@@ -343,6 +362,11 @@ def run(etf: pd.DataFrame, contracts: dict[str, dict],
     wave_done: set[str] = set()
     stats = defaultdict(int)
     daily: list[dict] = []
+    # 日级「可成交」探针（2026-11-30）：每日收盘时看链上是否真有合规候选。
+    # 只读、不建仓、不改账本 —— 用来把「无期权行情 / 无合规候选 / 空仓」三件事分开，
+    # 否则期权数据覆盖之前的日子会被算成「拦：无合适合约」，空仓率也被抬到接近 100%。
+    dq: dict[str, list[str]] = {"eligible": [], "no_candidate": [],
+                                "no_option": [], "signal": []}
 
     n = len(etf)
     for i in range(1, n):
@@ -401,6 +425,7 @@ def run(etf: pd.DataFrame, contracts: dict[str, dict],
         # 4) 信号 → 选档 → 开仓
         if bool(row["signal"]):
             stats["signal"] += 1
+            dq["signal"].append(today.isoformat())
             ok_cnt, _ = can_open([s.to_dict() for s in led.shorts.values()],
                                  underlying, params)
             if not ok_cnt:
@@ -408,15 +433,7 @@ def run(etf: pd.DataFrame, contracts: dict[str, dict],
             elif params.max_per_wave and underlying in wave_done:
                 stats["block_wave"] += 1
             else:
-                chain = []
-                for code, m in puts.items():
-                    s = closes.get(code)
-                    px = s.get(t) if s is not None else None
-                    if px is None or pd.isna(px) or px <= 0:
-                        continue
-                    chain.append({"code": code, "underlying": m["underlying"],
-                                  "strike": m["strike"], "expiry": m["expiry"],
-                                  "bid": float(px)})
+                chain = _chain_at(puts, closes, t)
                 pick = pick_put(chain, spot, today, params)
                 if pick is None:
                     stats["block_no_candidate"] += 1
@@ -435,14 +452,26 @@ def run(etf: pd.DataFrame, contracts: dict[str, dict],
                         stats["block_price" if "成交价" in why else "block_funds"] += 1
 
         if last_of_day:
+            # 日级探针（只读）：该交易日到底有没有可选合约
+            day_s = today.isoformat()
+            chain_probe = _chain_at(puts, closes, t)
+            if not chain_probe:
+                dq["no_option"].append(day_s)
+            elif pick_put(chain_probe, spot, today, params) is None:
+                dq["no_candidate"].append(day_s)
+            else:
+                dq["eligible"].append(day_s)
             snap = led.snapshot()
             daily.append({"date": today.isoformat(), "equity": snap["equity"],
                           "cash": snap["cash"], "open": len(led.shorts)})
             led.record_day(today.isoformat())      # 循环效率统计的日级快照
 
     trading_days = [d["date"] for d in daily]
+    day_quality = {k: sorted(set(v)) for k, v in dq.items()}
     return {"ledger": led, "stats": dict(stats), "daily": daily,
-            "cycle": led.cycle_stats(trading_days=trading_days)}
+            "day_quality": day_quality,
+            "cycle": led.cycle_stats(trading_days=trading_days,
+                                      day_quality=day_quality)}
 
 
 def _summary(res: dict, params: PaperParams, arm: str = ARM_A,
@@ -518,8 +547,18 @@ def _summary(res: dict, params: PaperParams, arm: str = ARM_A,
             f"- 空仓日：{cyc.get('idle_days', 0)} 天（只数交易日，不含休市）",
             f"- 重开间隔：n={rg.get('n', 0)} · 中位 {_n(rg.get('median'))} · "
             f"均值 {_n(rg.get('mean'))}",
-            "",
         ]
+        if cyc.get("eligible_days") is not None:
+            # 分母口径（2026-11-30）：空仓率只算「存在合规候选」的交易日
+            lines += [
+                f"- 可成交日（存在合规候选）：{cyc['eligible_days']} 天"
+                f" · 无合规候选：{cyc.get('no_candidate_days')} 天"
+                f" · 无期权行情：{cyc.get('no_option_days')} 天",
+                f"- 可成交日内空仓：{cyc.get('idle_days_eligible')} / {cyc['eligible_days']} 天"
+                f"（{_n(cyc.get('idle_rate_eligible_pct'))}%）",
+                f"- 有买9 信号的交易日：{cyc.get('signal_days')} 天",
+            ]
+        lines += [""]
     lines += ["### 成交明细（前 20 条）", "",
               "| 时间 | 动作 | 合约 | 行权价 | 张数 | 价 | 已实现 | 原因 |",
               "|:--|:--|:--|--:|--:|--:|--:|:--|"]
@@ -544,6 +583,8 @@ CAVEATS = [
     "- **到期窗口过滤是主要拦截源**：A 股 ETF 期权同时只有 4 个月份，",
     "  「拦：无合适合约」多数来自所选到期档不在 [min_dte, max_dte] 窗口内，",
     "  不是选档 bug —— 查看该时段实际在售月份的 DTE 即可确认。",
+    "- **分母口径**：空仓率 / 循环效率只把「存在合规候选的交易日」算进分母；",
+    "  期权数据覆盖之前的日子单列为「无期权行情」，不计拦截、不进分母。",
     "- **本报告不是策略结论**：只验证账本记账与规则链路，不做参数裁决。",
 ]
 
@@ -680,6 +721,15 @@ def run_replay(*, etf_csv: str, opt_dirs, contracts_csv: str,
         "overlap_first": max(etf["dt"].iloc[0], opt_first).strftime("%Y-%m-%d %H:%M"),
         "overlap_last": min(etf["dt"].iloc[-1], opt_last).strftime("%Y-%m-%d %H:%M"),
     }
+    # 交易日级三段拆分（2026-11-30）：把「没有期权行情」的日子从可成交日里剔出去，
+    # 否则它们会被算成「拦：无合适合约」、还会把空仓率抬到接近 100%。
+    etf_days = sorted({d.date() for d in etf["dt"]})
+    overlap_days = [d for d in etf_days if opt_first.date() <= d <= opt_last.date()]
+    window["etf_days"] = len(etf_days)
+    window["overlap_days"] = len(overlap_days)
+    window["no_option_days"] = len(etf_days) - len(overlap_days)
+    window["no_option_pre_days"] = sum(1 for d in etf_days if d < opt_first.date())
+    window["no_option_post_days"] = sum(1 for d in etf_days if d > opt_last.date())
     notes: list[str] = []
     if opt_first > etf["dt"].iloc[0]:
         notes.append(f"{window['etf_first']} ~ {window['opt_first']} 无期权行情："
@@ -704,10 +754,15 @@ def run_replay(*, etf_csv: str, opt_dirs, contracts_csv: str,
         "# 模拟账本历史回放",
         "",
         f"- 标的：**{underlying}** · 初始资金：{initial:,.2f} 元",
-        f"- 回放区间：{window['etf_first']} ~ {window['etf_last']}（{window['etf_bars']} 根 1m）",
+        f"- 回放区间：{window['etf_first']} ~ {window['etf_last']}（{window['etf_bars']} 根 1m · "
+        f"{window['etf_days']} 个交易日）",
         f"- 期权行情覆盖：{window['opt_first']} ~ {window['opt_last']}"
         f"（{window['opt_codes']} 个 put 合约有行情）",
-        f"- 有效重叠区间：**{window['overlap_first']} ~ {window['overlap_last']}**",
+        f"- 有效重叠区间（可成交）：**{window['overlap_first']} ~ {window['overlap_last']}**"
+        f"，共 {window['overlap_days']} 个交易日",
+        f"- 不可成交：{window['no_option_days']} 个交易日无期权行情"
+        f"（前 {window['no_option_pre_days']} 天 / 后 {window['no_option_post_days']} 天）"
+        " —— 该段买9 计入「拦：无合适合约」，**不进循环效率分母**",
         f"- 规则参数：止盈 {params.take_profit_pct:.0f}% · DTE 强平 ≤{params.force_close_dte} · "
         f"到期窗口 [{params.min_dte}, {params.max_dte}] · 每浪 {params.max_per_wave}",
         "",
