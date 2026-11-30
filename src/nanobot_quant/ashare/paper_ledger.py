@@ -47,6 +47,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+from . import SIM_CAPITAL_BASELINE
+
 DEFAULT_MULT = 10_000                 # 每张 = 10000 份名义（A 股 ETF 期权统一）
 DEFAULT_TICK = 0.0001                 # 最小变动价位；1 tick × 10000 = 1 元/张
 FEE_OPEN_PER_CONTRACT = 1.2           # 卖出开仓手续费（元/张，用户提供，待确认是否含交易所费）
@@ -136,7 +138,7 @@ class EtfHolding:
 class PaperLedger:
     """模拟账本。全部状态在内存，``snapshot()`` 给 runner 落盘用。"""
 
-    initial_cash: float = 500_000.0
+    initial_cash: float = SIM_CAPITAL_BASELINE
     cash: float = 0.0
     mult: int = DEFAULT_MULT
     tick: float = DEFAULT_TICK
@@ -385,7 +387,7 @@ class PaperLedger:
         """从 ``to_state()`` 的输出恢复。残缺/非法的行跳过（不拿猜测补仓）。"""
         st = state if isinstance(state, dict) else {}
         ledger = cls(
-            initial_cash=float(st.get("initial_cash") or 500_000.0),
+            initial_cash=float(st.get("initial_cash") or SIM_CAPITAL_BASELINE),
             cash=float(st.get("cash") or 0.0),
             mult=int(st.get("mult") or DEFAULT_MULT),
             tick=float(st.get("tick") if st.get("tick") is not None else DEFAULT_TICK),

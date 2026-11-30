@@ -42,6 +42,7 @@ from pathlib import Path
 import pandas as pd
 
 from nanobot_quant import credential_registry as creg
+from nanobot_quant.ashare import SIM_CAPITAL_BASELINE
 from nanobot_quant.ashare.paper_ledger import PaperLedger
 from nanobot_quant.ashare.paper_strategy import (
     ARM_A,
@@ -61,7 +62,7 @@ KEEP_RESULTS = 10                   # 自动清理：只留最近 N 份
 PROGRESS_EVERY_BARS = 2000          # 进度回调节流（按 bar 数）
 DATASET_CACHE_S = 60.0              # 数据集扫描缓存（页面会反复刷新）
 DEFAULT_UNDERLYING = "510050.SH"
-DEFAULT_INITIAL = 500_000.0
+DEFAULT_INITIAL = SIM_CAPITAL_BASELINE   # §33.87.14：研究层统一资金基准
 ARMS_ALL = ("a", "b", "both")
 
 DATA_ROOT_CANDIDATES = (

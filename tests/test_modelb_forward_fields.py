@@ -1,7 +1,9 @@
 """模型 B 记录器 §33.87.10 第一档字段单测（决策行 / 三档估值 / 到期 / 资金快照）。
 
 纪律（与实现一致）：
-- 缺数据一律 ``null`` + 原因，**不估算**（尤其账户资金：没有快照就 ``no_cash_data``）；
+- 缺数据一律 ``null`` + 原因，**不估算**（真实账户资金：没有快照就 ``cash_real_available=null``）；
+- 资金基准（§33.87.14）：默认以模拟池（50 万）作资金门输入，真实快照并列记录不参与判定；
+  ``sim_capital=0`` 才退回旧口径——没有快照就 ``no_cash_data``；
 - append-only，同一 observation_id 只写一行；
 - ``missing`` 只表示「pnl 算不出来」，估值缺口记在 ``valuation_missing``。
 """
@@ -79,7 +81,10 @@ def test_decision_no_contract_beats_cash_check(root, monkeypatch):
     mfw.record_observations(["510300.SH"], now=datetime(2026, 11, 28, 14, 50))
     row = mfw.load_decisions()[0]
     assert row["reject_reason"] == "no_contract"
-    assert row["cash_available_at_entry"] is None and row["cash_src"] == "none"
+    # 资金基准（§33.87.14）：默认模拟池 50 万 → 门输入有值；真实快照仍为无
+    assert row["cash_basis"] == "sim"
+    assert row["cash_available_at_entry"] == pytest.approx(500000.0)
+    assert row["cash_real_available"] is None and row["cash_src"] == "none"
 
 
 def test_decision_dte_and_delta_gates(root, monkeypatch):
@@ -97,13 +102,44 @@ def test_decision_dte_and_delta_gates(root, monkeypatch):
     assert mfw.load_decisions()[0]["reject_reason"] == "delta_band"
 
 
+def test_decision_sim_capital_is_default_basis(root, monkeypatch):
+    """默认（无参数文件）就以模拟池 50 万作资金门输入，无快照也能开仓——
+    目的是验证决策逻辑，资金不该成为样本瓶颈（§33.87.14）。"""
+    _patch_chain(monkeypatch, dte=10)
+    _patch_state(monkeypatch, "R")
+    mfw.record_observations(["510300.SH"], now=datetime(2026, 11, 28, 14, 50))
+    row = mfw.load_decisions()[0]
+    assert row["action"] == "open" and row["reject_reason"] == ""
+    assert row["cash_basis"] == "sim"
+    assert row["cash_available_at_entry"] == pytest.approx(500000.0)
+    assert row["cash_sim_capital"] == pytest.approx(500000.0)
+    assert row["cash_real_available"] is None
+
+
 def test_decision_no_cash_data_without_snapshot(root, monkeypatch):
+    """模拟池关闭（sim_capital=0）后退回旧口径：没有快照就 no_cash_data。"""
+    mfw.save_forward_config(sim_capital=0)
     _patch_chain(monkeypatch, dte=10)
     _patch_state(monkeypatch, "R")
     mfw.record_observations(["510300.SH"], now=datetime(2026, 11, 28, 14, 50))
     row = mfw.load_decisions()[0]
     assert row["reject_reason"] == "no_cash_data"
+    assert row["cash_basis"] == "none" and row["cash_available_at_entry"] is None
+    assert row["cash_sim_capital"] is None
     assert row["cash_stale"] is None and row["collateral_self"] == pytest.approx(40000.0)
+
+
+def test_decision_sim_capital_too_small_still_rejects(root, monkeypatch):
+    """模拟池不是无底洞：低于自管担保额仍然 fail-closed（说明门真在看担保）。"""
+    mfw.save_forward_config(sim_capital=1000.0)
+    _patch_chain(monkeypatch, dte=10)
+    _patch_state(monkeypatch, "R")
+    mfw.record_observations(["510300.SH"], now=datetime(2026, 11, 28, 14, 50))
+    row = mfw.load_decisions()[0]
+    assert row["reject_reason"] == "no_cash"
+    assert row["cash_basis"] == "sim"
+    assert row["cash_available_at_entry"] == pytest.approx(1000.0)
+    assert row["cash_sim_capital"] == pytest.approx(1000.0)
 
 
 def test_decision_open_with_cash_snapshot(root, monkeypatch):
@@ -115,7 +151,10 @@ def test_decision_open_with_cash_snapshot(root, monkeypatch):
     mfw.record_observations(["510300.SH"], now=datetime(2026, 11, 28, 14, 50))
     row = mfw.load_decisions()[0]
     assert row["action"] == "open" and row["reject_reason"] == ""
-    assert row["cash_available_at_entry"] == pytest.approx(90000.0)
+    # 模拟池优先：门输入 = 模拟池；真实快照并列记录、不参与判定
+    assert row["cash_basis"] == "sim"
+    assert row["cash_available_at_entry"] == pytest.approx(500000.0)
+    assert row["cash_real_available"] == pytest.approx(90000.0)
     assert row["cash_src"] == "settlement" and row["cash_asof"] == "20261128"
     assert row["cash_age_days"] == 0 and row["cash_stale"] is False
     assert row["cash_check"] == "ok"
@@ -127,13 +166,29 @@ def test_decision_open_with_cash_snapshot(root, monkeypatch):
         40000.0 - (0.05 * 10000 - mfw.FEE_SELL))
 
 
+def test_decision_snapshot_basis_when_sim_off(root, monkeypatch):
+    """sim_capital=0 时退回快照基准：门输入 = 真实快照可用资金。"""
+    mfw.save_forward_config(sim_capital=0)
+    _patch_chain(monkeypatch, dte=10)
+    _patch_state(monkeypatch, "R")
+    acct.append_snapshot(day="20261128", cash_available=90000.0, source="settlement")
+    mfw.record_observations(["510300.SH"], now=datetime(2026, 11, 28, 14, 50))
+    row = mfw.load_decisions()[0]
+    assert row["action"] == "open" and row["cash_basis"] == "snapshot"
+    assert row["cash_available_at_entry"] == pytest.approx(90000.0)
+    assert row["cash_real_available"] == pytest.approx(90000.0)
+
+
 def test_decision_no_cash_when_snapshot_short(root, monkeypatch):
+    """模拟池关闭时旧口径：快照可用资金 < 自管担保 ⇒ no_cash。"""
+    mfw.save_forward_config(sim_capital=0)
     _patch_chain(monkeypatch, dte=10)
     _patch_state(monkeypatch, "R")
     acct.append_snapshot(day="20261128", cash_available=1000.0, source="manual")
     mfw.record_observations(["510300.SH"], now=datetime(2026, 11, 28, 14, 50))
     row = mfw.load_decisions()[0]
     assert row["reject_reason"] == "no_cash" and row["action"] == "reject"
+    assert row["cash_basis"] == "snapshot"
 
 
 def test_decision_exchange_collateral_from_contract_snapshot(root, monkeypatch):
@@ -350,6 +405,9 @@ def test_portfolio_daily_null_when_no_snapshot(root):
     assert row["na_reason"] == "no_account_snapshot"
     assert row["open_collateral_self"] is None
     assert row["na_reason_position"] == "research_recorder_no_position"
+    # 资金基准：组合行仍是真实账户口径（null），模拟池只并列记录
+    assert row["cash"] is None and row["sim_capital"] == pytest.approx(500000.0)
+    assert row["cash_basis"] == "sim"
     again = mfw.record_portfolio_daily(now=datetime(2026, 11, 28, 10, 0))
     assert again.get("skipped") == "recorded" and len(mfw.load_portfolio()) == 1
 
@@ -374,7 +432,27 @@ def test_files_summary_surfaces_new_files_and_counts(root, monkeypatch):
     mfw.record_observations(["510300.SH"], now=datetime(2026, 11, 28, 14, 50))
     st = mfw.files_summary()
     assert st["decisions"]["rows"] == 1
-    assert st["by_action"] == {"open": 0, "reject": 1}
-    assert st["reject_reasons"] == {"no_cash_data": 1}
+    # 模拟池默打开：闸门全过 ⇒ 就是 open（不再被 no_cash_data 挡住）
+    assert st["by_action"] == {"open": 1, "reject": 0}
+    assert st["reject_reasons"] == {}
+    assert st["cash_basis"]["gate_src"] == "sim"
+    assert st["cash_basis"]["sim_capital"] == pytest.approx(500000.0)
     assert st["account"]["rows"] == 0 and st["account"]["latest"] == {}
     assert st["portfolio"]["rows"] == 0
+
+
+def test_sim_capital_baseline_is_single_source():
+    """资金基准只有一个家：包常量，模拟池 / 模拟账本 / 回放默认值同源（§33.87.14）。"""
+    import dataclasses
+
+    from nanobot_quant.ashare import SIM_CAPITAL_BASELINE
+    from nanobot_quant.ashare import paper_replay
+    from nanobot_quant.ashare.paper_ledger import PaperLedger
+
+    assert SIM_CAPITAL_BASELINE == pytest.approx(500000.0)
+    assert mfw.SIM_CAPITAL_BASELINE == SIM_CAPITAL_BASELINE
+    assert mfw.DEFAULT_CFG["sim_capital"] == SIM_CAPITAL_BASELINE
+    assert paper_replay.DEFAULT_INITIAL == SIM_CAPITAL_BASELINE
+    default_cash = [f.default for f in dataclasses.fields(PaperLedger)
+                    if f.name == "initial_cash"][0]
+    assert default_cash == SIM_CAPITAL_BASELINE
