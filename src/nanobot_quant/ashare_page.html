@@ -770,8 +770,16 @@ function renderReplayResult(p) {
   const inp = p.input || {};
   let h = '<div class="hint">' + String(p.created || '').replace('T', ' ').slice(0, 19)
     + ' · ' + (inp.underlying || '') + ' · 回放区间 ' + (w.etf_first || '—') + ' ~ ' + (w.etf_last || '—')
-    + '（' + (w.etf_bars || 0) + ' 根）· 期权覆盖 ' + (w.opt_first || '—') + ' ~ ' + (w.opt_last || '—')
-    + ' · 有效重叠 ' + (w.overlap_first || '—') + ' ~ ' + (w.overlap_last || '—') + '</div>';
+    + '（' + (w.etf_bars || 0) + ' 根 1m' + (w.etf_days ? ' · ' + w.etf_days + ' 个交易日' : '') + '）'
+    + ' · 期权覆盖 ' + (w.opt_first || '—') + ' ~ ' + (w.opt_last || '—')
+    + ' · 有效重叠 ' + (w.overlap_first || '—') + ' ~ ' + (w.overlap_last || '—')
+    + (w.overlap_days ? '（' + w.overlap_days + ' 个可成交交易日）' : '') + '</div>';
+  if (w.no_option_days) {
+    h += '<div class="hint warn" style="margin-top:4px">不可成交：' + w.no_option_days
+      + ' 个交易日无期权行情（前 ' + (w.no_option_pre_days || 0) + ' 天 / 后 '
+      + (w.no_option_post_days || 0) + ' 天）—— 该段买9 计入「拦：无合适合约」，'
+      + '不进循环效率分母。</div>';
+  }
   if ((w.notes || []).length) {
     h += '<div class="hint warn" style="margin-top:4px">' + w.notes.join('<br>') + '</div>';
   }
@@ -795,6 +803,12 @@ function renderReplayResult(p) {
         + '，最长 ' + num(hd.max) + '）'
         + ' · 担保占用 ' + rpMoney(cyc.collateral_days) + ' 元·天'
         + ' · 空仓 ' + (cyc.idle_days || 0) + ' 天'
+        + (cyc.eligible_days === null || cyc.eligible_days === undefined ? ''
+          : '（可成交日 ' + cyc.eligible_days + ' 天中空仓 ' + (cyc.idle_days_eligible || 0)
+            + ' 天' + (cyc.idle_rate_eligible_pct === null || cyc.idle_rate_eligible_pct === undefined
+              ? '' : ' · ' + cyc.idle_rate_eligible_pct + '%') + '）')
+        + (cyc.signal_days === null || cyc.signal_days === undefined ? ''
+          : ' · 有买9 信号 ' + cyc.signal_days + ' 天')
         + ' · 重开间隔中位 ' + num(rg.median) + ' 天（n=' + (rg.n || 0) + '）</div>';
     }
     h += rpFillsTable(a.fills_detail, 20);

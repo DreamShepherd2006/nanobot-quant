@@ -406,7 +406,8 @@ class PaperLedger:
         self.day_log.sort(key=lambda r: str(r.get("day") or ""))
         return row
 
-    def cycle_stats(self, trading_days: list[str] | None = None) -> dict:
+    def cycle_stats(self, trading_days: list[str] | None = None,
+                    day_quality: dict | None = None) -> dict:
         """资金循环效率四指标：holding_days / collateral_days / idle_days / reopen_gap。
 
         口径（写死）：
@@ -415,6 +416,15 @@ class PaperLedger:
         - ``collateral_days``：``Σ day_log.collateral``（元·天），即 ∫担保 dt 的日级积分。
         - ``idle_days``：``day_log`` 中担保占用为 0 的交易日数（只数交易日）。
         - ``reopen_gap``：同一标的前一笔平仓到下一笔开仓的间隔（天，同上 basis）。
+
+        ``day_quality``（可选，回放侧日级探针给的分类）
+        ------------------------------------------------
+        - ``eligible`` / ``no_candidate`` / ``no_option`` / ``signal``：交易日字符串列表。
+        - 给了就额外输出 ``eligible_days`` / ``idle_days_eligible`` / ``idle_rate_eligible_pct``
+          等字段：**空仓率的分母只算「存在合规候选」的交易日**。不这么做的话，期权数据
+          覆盖之前的日子（没有可选合约）会被算成「空仓」，把空仓率抬到接近 100% ——
+          那是数据边界，不是策略行为。
+        - 不给（实时账本走这条）就置 ``None``，不猜、不静默填 0。
         """
         from statistics import median
 
@@ -473,18 +483,39 @@ class PaperLedger:
             }
 
         coll = [float(r.get("collateral") or 0.0) for r in self.day_log]
-        idle = sum(1 for r in self.day_log
-                   if float(r.get("collateral") or 0.0) <= 0
-                   and int(r.get("shorts") or 0) == 0)
-        return {
+        idle_rows = {_d(r.get("day")) for r in self.day_log
+                     if float(r.get("collateral") or 0.0) <= 0
+                     and int(r.get("shorts") or 0) == 0}
+        out = {
             "basis": basis,
             "observed_days": len(self.day_log),
             "holding_days": _agg(holds),
             "collateral_days": round(sum(coll), 2),
             "collateral_days_unit": "元·天",
-            "idle_days": int(idle),
+            "idle_days": len(idle_rows),
             "reopen_gap_days": _agg(gaps),
         }
+        if day_quality is None:
+            out.update({"eligible_days": None, "no_candidate_days": None,
+                        "no_option_days": None, "signal_days": None,
+                        "idle_days_eligible": None, "idle_rate_eligible_pct": None})
+            return out
+
+        def _days(key: str) -> set[str]:
+            return {x for x in (_d(v) for v in (day_quality.get(key) or [])) if x}
+
+        elig = _days("eligible")
+        idle_in_elig = len(elig & idle_rows)
+        out.update({
+            "eligible_days": len(elig),
+            "no_candidate_days": len(_days("no_candidate")),
+            "no_option_days": len(_days("no_option")),
+            "signal_days": len(_days("signal")),
+            "idle_days_eligible": idle_in_elig,
+            "idle_rate_eligible_pct": (round(idle_in_elig / len(elig) * 100.0, 1)
+                                       if elig else None),
+        })
+        return out
 
     def check_consistency(self, tol: float = 0.02) -> dict:
         """``equity − initial == 已实现 + 浮盈 − 在仓开仓费`` 的自检（不参与决策）。
