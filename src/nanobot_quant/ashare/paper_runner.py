@@ -546,6 +546,8 @@ class PaperRunner(LiveRunnerBase):
             r = led.sell_open(
                 code=str(pick["code"]), underlying=sym, strike=float(pick["strike"]),
                 expiry=str(pick["expiry"]), qty=1, ts=ts,
+                mult=int(pick.get("mult") or params.mult),
+                mult_source="chain_snapshot",
                 reason=f"low9: setup={sig['count']} spot={spot:.3f}",
                 px=float(pick.get("bid") or 0.0) or None,
             )
@@ -566,6 +568,8 @@ class PaperRunner(LiveRunnerBase):
 
         out["equity"] = led.snapshot()["equity"]
         out["open"] = len(led.shorts)
+        # 循环效率日级快照（同一天幂等覆盖；保证 idle_days/collateral_days 有分母）
+        led.record_day(str(ts)[:10])
         return out
 
     @staticmethod
@@ -622,7 +626,8 @@ class PaperRunner(LiveRunnerBase):
             bid = float(q.get("bid") or 0.0)
             chain.append({"code": i["code"], "underlying": sym,
                           "strike": float(i["strike"]), "expiry": str(i["expire"]),
-                          "bid": bid})
+                          "bid": bid,
+                          "mult": int(i.get("mult") or 0) or None})
         return chain
 
 

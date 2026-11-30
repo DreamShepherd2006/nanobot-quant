@@ -22,9 +22,18 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import date, datetime
 
+from .paper_ledger import (
+    FEE_BASIS_CONSERVATIVE,
+    FEE_BASIS_MEASURED,
+    FEE_CLOSE_MEASURED,
+    FEE_OPEN_MEASURED,
+    fees_for_basis,
+)
+
 DEFAULT_MULT = 10_000
-FEE_OPEN_PER_CONTRACT = 1.2
-FEE_CLOSE_PER_CONTRACT = 1.7   # 买入平仓费（元/张）；仅「往返后收益率」口径使用，不改选档排序
+# 兼容旧引用名：现在指「实测口径」，不再代表 1.2（旧假设值见 paper_ledger）
+FEE_OPEN_PER_CONTRACT = FEE_OPEN_MEASURED
+FEE_CLOSE_PER_CONTRACT = FEE_CLOSE_MEASURED
 
 
 @dataclass
@@ -43,11 +52,28 @@ class PaperParams:
     # 出场
     take_profit_pct: float = 50.0    # 权利金回落 50% 买回
     force_close_dte: int = 5         # DTE <= 5 强平（赚权利金的标的：宁可少赚也不接货）
-    # 费用
-    fee_open: float = FEE_OPEN_PER_CONTRACT
+    # 费用（双轨：实测 0.00/1.70；保守 1.20/1.70。选档用**往返**成本，不只用开仓费）
+    fee_open: float = FEE_OPEN_MEASURED
+    fee_close: float = FEE_CLOSE_MEASURED
+    fee_basis: str = FEE_BASIS_MEASURED
     mult: int = DEFAULT_MULT
 
+    @property
+    def fee_round_trip(self) -> float:
+        """往返手续费（元/张）——选档与 breakeven 必须用往返值，不能只用开仓费。"""
+        return float(self.fee_open) + float(self.fee_close)
+
+    @classmethod
+    def from_fee_basis(cls, basis: str, **kw) -> "PaperParams":
+        """按费用基准构造参数（未知 basis fail-closed，不静默回落）。"""
+        fo, fc = fees_for_basis(basis)
+        return cls(fee_open=fo, fee_close=fc, fee_basis=str(basis), **kw)
+
     def __post_init__(self) -> None:
+        if str(self.fee_basis) not in (FEE_BASIS_MEASURED, FEE_BASIS_CONSERVATIVE):
+            raise ValueError(
+                f"未知 fee_basis={self.fee_basis!r}，可选："
+                f"{FEE_BASIS_MEASURED} / {FEE_BASIS_CONSERVATIVE}")
         if self.min_dte <= self.force_close_dte:
             raise ValueError(
                 f"min_dte({self.min_dte}) 必须大于 force_close_dte("
@@ -66,13 +92,13 @@ def days_to_expiry(expiry: str | date, today: date) -> int:
 
 
 def net_premium(bid: float, mult: int = DEFAULT_MULT,
-                fee: float = FEE_OPEN_PER_CONTRACT) -> float:
-    """卖出一张的净权利金（元）= bid × 面值 − 手续费。"""
+                fee: float = FEE_OPEN_MEASURED + FEE_CLOSE_MEASURED) -> float:
+    """卖出一张的净权利金（元）= bid × 面值 − 往返手续费。"""
     return float(bid) * mult - float(fee)
 
 
 def net_yield_pct(strike: float, bid: float, mult: int = DEFAULT_MULT,
-                  fee: float = FEE_OPEN_PER_CONTRACT) -> float:
+                  fee: float = FEE_OPEN_MEASURED + FEE_CLOSE_MEASURED) -> float:
     """净收益率（%）= 净权利金 ÷ 担保额 × 100。"""
     collateral = float(strike) * mult
     if collateral <= 0:
@@ -117,11 +143,19 @@ def rank_puts(chain: list[dict], spot: float, today: date,
             continue
         if abs(strike - float(spot)) > band_abs:
             continue
-        np_ = net_premium(bid, p.mult, p.fee_open)
+        try:
+            c_mult = int(c.get("mult") or p.mult)   # 逐合约乘数（510500 = 10,180）
+        except (TypeError, ValueError):
+            c_mult = int(p.mult)
+        if c_mult <= 0:
+            c_mult = int(p.mult)
+        fee_rt = p.fee_round_trip          # 往返费用（实测 1.70；旧实现只扣开仓 1.2）
+        np_ = net_premium(bid, c_mult, fee_rt)
         if np_ <= 0:                       # 扣费后不赚钱的合约一律排除（fail-closed）
             continue
-        y = net_yield_pct(strike, bid, p.mult, p.fee_open)
-        out.append((y, i, dict(c, dte=dte, net_premium=round(np_, 2),
+        y = net_yield_pct(strike, bid, c_mult, fee_rt)
+        out.append((y, i, dict(c, dte=dte, mult=c_mult, fee_round_trip=fee_rt,
+                               net_premium=round(np_, 2),
                                net_yield_pct=round(y, 4))))
     # 降序、稳定：同分保持入参顺序 —— 与旧 pick_put 的「首个最大值」语义逐位一致
     out.sort(key=lambda t: (-t[0], t[1]))

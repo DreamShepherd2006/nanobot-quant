@@ -49,11 +49,34 @@ from typing import Any
 
 from . import SIM_CAPITAL_BASELINE
 
-DEFAULT_MULT = 10_000                 # 每张 = 10000 份名义（A 股 ETF 期权统一）
-DEFAULT_TICK = 0.0001                 # 最小变动价位；1 tick × 10000 = 1 元/张
-FEE_OPEN_PER_CONTRACT = 1.2           # 卖出开仓手续费（元/张，用户提供，待确认是否含交易所费）
-FEE_CLOSE_PER_CONTRACT = 1.7          # 买入平仓手续费（元/张）
-FEE_EXERCISE_RATIO = 0.0002           # 行权费：0.02% × 名义，仅 ITM 收取
+DEFAULT_MULT = 10_000                 # 每张 = 10000 份名义（仅 510050/588000/510300；510500 = 10,180）
+DEFAULT_TICK = 0.0001                 # 最小变动价位；1 tick × Multiplier = 1 元/张（510500 = 1.018）
+
+# ── 费用双轨（2026-11-30 实测：卖开 0.00 / 买平 1.70；旧「1.2 卖开」是假设值）──
+# 见 docs/quant-system.md §33.89 / skill qmt-put-strategy。每笔成交落 ``fee_basis``，
+# 不同 basis 的结果不得相减或互相替代。
+FEE_BASIS_MEASURED = "measured"                     # 实测口径（默认）
+FEE_BASIS_CONSERVATIVE = "published_conservative"   # 公开规则保守口径
+FEE_BASIS_LEGACY = "legacy_state"                   # 旧账本状态（未标 basis）
+FEE_OPEN_MEASURED = 0.0                             # 卖出开仓（实测 0.00）
+FEE_CLOSE_MEASURED = 1.70                           # 买入平仓（实测 1.70）
+FEE_OPEN_CONSERVATIVE = 1.20                        # 旧假设值，仅保守档使用
+FEE_CLOSE_CONSERVATIVE = 1.70
+# 兼容旧引用名（指「实测口径」，不再代表 1.2）
+FEE_OPEN_PER_CONTRACT = FEE_OPEN_MEASURED
+FEE_CLOSE_PER_CONTRACT = FEE_CLOSE_MEASURED
+FEE_EXERCISE_RATIO = 0.0002           # 行权费：0.02% × 名义，仅 ITM 收取（实测 0.00，暂留公式）
+
+
+def fees_for_basis(basis: str) -> tuple[float, float]:
+    """返回 ``(fee_open, fee_close)``；未知 basis fail-closed 报错（不静默回落）。"""
+    b = str(basis or "").strip()
+    if b == FEE_BASIS_MEASURED:
+        return FEE_OPEN_MEASURED, FEE_CLOSE_MEASURED
+    if b == FEE_BASIS_CONSERVATIVE:
+        return FEE_OPEN_CONSERVATIVE, FEE_CLOSE_CONSERVATIVE
+    raise ValueError(f"未知费用基准 fee_basis={basis!r}，可选："
+                     f"{FEE_BASIS_MEASURED} / {FEE_BASIS_CONSERVATIVE}")
 
 
 def _round2(x: float) -> float:
@@ -72,6 +95,7 @@ class ShortPut:
     entry_px: float                   # 权利金单价（已含 −1 tick 的保守化）
     entry_ts: str
     mult: int = DEFAULT_MULT
+    mult_source: str = "global_default"
     entry_fee: float = 0.0
     mark_px: float = 0.0              # 当前 mark（用于浮盈亏与净值）
     reason: str = ""
@@ -100,6 +124,8 @@ class ShortPut:
             "qty": self.qty,
             "entry_px": self.entry_px,
             "entry_ts": self.entry_ts,
+            "mult": int(self.mult),
+            "mult_source": self.mult_source,
             "collateral": _round2(self.collateral),
             "mark_px": self.mark_px,
             "pnl_pct": round(self.pnl_pct(), 4),
@@ -142,16 +168,34 @@ class PaperLedger:
     cash: float = 0.0
     mult: int = DEFAULT_MULT
     tick: float = DEFAULT_TICK
-    fee_open: float = FEE_OPEN_PER_CONTRACT
-    fee_close: float = FEE_CLOSE_PER_CONTRACT
+    fee_open: float = FEE_OPEN_MEASURED
+    fee_close: float = FEE_CLOSE_MEASURED
+    fee_basis: str = FEE_BASIS_MEASURED
     fee_exercise_ratio: float = FEE_EXERCISE_RATIO
     shorts: dict[str, ShortPut] = field(default_factory=dict)   # code → 义务仓
     etf: dict[str, EtfHolding] = field(default_factory=dict)    # underlying → 现货
     fills: list[dict] = field(default_factory=list)             # append-only 成交
+    # 逐合约乘数（code → OptUnit）。空 dict 时回退 ``mult``（全局默认 10,000）。
+    mult_by_code: dict[str, int] = field(default_factory=dict)
+    mult_source_by_code: dict[str, str] = field(default_factory=dict)
+    # 每日资金占用快照（``record_day`` 写入，供 cycle_stats 用）
+    day_log: list[dict] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if not self.cash:
             self.cash = float(self.initial_cash)
+
+    # ── 乘数（逐合约优先，绝不默认 10,000 覆盖 510500 的 10,180） ──
+
+    def mult_for(self, code: str) -> int:
+        try:
+            m = int(self.mult_by_code.get(str(code)) or 0)
+        except (TypeError, ValueError):
+            m = 0
+        return m if m > 0 else int(self.mult)
+
+    def mult_source_for(self, code: str) -> str:
+        return str(self.mult_source_by_code.get(str(code)) or "global_default")
 
     # ── 资金 ──────────────────────────────────────────────
 
@@ -174,7 +218,8 @@ class PaperLedger:
 
     def sell_open(self, *, code: str, underlying: str, strike: float, expiry: str,
                   qty: int, bar_close: float = 0.0, ts: str, reason: str = "",
-                  px: float | None = None) -> dict:
+                  px: float | None = None, mult: int | None = None,
+                  mult_source: str = "") -> dict:
         """卖出开仓。返回 ``{"ok": True, "fill": {...}}`` 或 ``{"ok": False, "reason": ...}``。
 
         fail-closed 判据（任一不满足即拒绝，不打折、不近似）：
@@ -182,6 +227,9 @@ class PaperLedger:
 
         ``px`` 给了真实卖一价就直接用（盘口优先），否则按 bar 收盘 − 1 tick
         保守化 —— 有实盘盘口时 "bar 收盘" 本身就是近似值，不该再叠一层 tick。
+
+        ``mult`` 为逐合约乘数（OptUnit）；不传则按 ``mult_by_code`` → ``mult``
+        回退，且 ``mult_source`` 会如实记下来源（不得静默按 10,000 算 510500）。
         """
         if code in self.shorts:
             return {"ok": False, "reason": f"合约已有持仓，不可重复开仓（{code}）"}
@@ -190,24 +238,35 @@ class PaperLedger:
         px = float(px) if (px is not None and float(px) > 0) else self.sell_price(bar_close)
         if px <= 0:
             return {"ok": False, "reason": f"成交价非正（bar_close={bar_close}）"}
-        need = float(strike) * self.mult * int(qty)
+        try:
+            m = int(mult) if mult is not None else 0
+        except (TypeError, ValueError):
+            m = 0
+        if m <= 0:
+            m = self.mult_for(code)
+            src = mult_source or self.mult_source_for(code)
+        else:
+            src = mult_source or "contract_meta"
+        need = float(strike) * m * int(qty)
         avail = self.available_cash()
         if avail + 1e-9 < need:
             return {"ok": False,
                     "reason": f"担保不足：需 {need:.2f}、可用 {avail:.2f}（100% 全损口径）"}
-        premium = px * self.mult * int(qty)
+        premium = px * m * int(qty)
         fee = self.fee_open * int(qty)
         self.cash += premium - fee
         self.shorts[code] = ShortPut(
             code=code, underlying=underlying, strike=float(strike),
             expiry=str(expiry), qty=int(qty), entry_px=px, entry_ts=ts,
-            mult=self.mult, entry_fee=fee, mark_px=px, reason=reason,
+            mult=m, mult_source=src, entry_fee=fee, mark_px=px, reason=reason,
         )
         fill = {
             "ts": ts, "action": "sell_open", "code": code, "underlying": underlying,
             "strike": float(strike), "expiry": str(expiry), "qty": int(qty),
             "px": round(px, 6), "premium": _round2(premium), "fee": _round2(fee),
             "cash_delta": _round2(premium - fee), "reason": reason,
+            "mult": m, "mult_source": src,
+            "fee_open": round(float(self.fee_open), 4), "fee_basis": self.fee_basis,
         }
         self.fills.append(fill)
         return {"ok": True, "fill": fill}
@@ -235,6 +294,8 @@ class PaperLedger:
             "px": round(px, 6), "cost": _round2(cost), "fee": _round2(fee),
             "cash_delta": _round2(-(cost + fee)), "realized": _round2(realized),
             "hold_ts": sp.entry_ts, "reason": reason,
+            "mult": int(sp.mult), "mult_source": sp.mult_source,
+            "fee_close": round(float(self.fee_close), 4), "fee_basis": self.fee_basis,
         }
         self.fills.append(fill)
         return {"ok": True, "fill": fill}
@@ -283,6 +344,8 @@ class PaperLedger:
             "assign_cost": _round2(gross), "fee": _round2(fee),
             "realized": _round2(realized), "cash_delta": _round2(-(gross + fee)),
             "note": note, "reason": reason,
+            "mult": int(sp.mult), "mult_source": sp.mult_source,
+            "fee_basis": self.fee_basis,
         }
         self.fills.append(fill)
         return {"ok": True, "fill": fill}
@@ -322,6 +385,107 @@ class PaperLedger:
         """未平仓合约已付的开仓手续费（浮盈里不含它，但现金里已经扣了）。"""
         return sum(s.entry_fee for s in self.shorts.values())
 
+    # ── 资金循环效率（B1 spec 四指标） ─────────────────────
+
+    def record_day(self, day: str, *, is_trading_day: bool = True) -> dict | None:
+        """记录某交易日收盘时的资金占用（同一 day 幂等覆盖，按日期排序）。"""
+        d = str(day or "")[:10]
+        if not d or not is_trading_day:
+            return None
+        row = {
+            "day": d,
+            "collateral": _round2(self.collateral_locked()),
+            "shorts": len(self.shorts),
+            "equity": _round2(self.equity()),
+        }
+        for i, r in enumerate(self.day_log):
+            if str(r.get("day") or "")[:10] == d:
+                self.day_log[i] = row
+                return row
+        self.day_log.append(row)
+        self.day_log.sort(key=lambda r: str(r.get("day") or ""))
+        return row
+
+    def cycle_stats(self, trading_days: list[str] | None = None) -> dict:
+        """资金循环效率四指标：holding_days / collateral_days / idle_days / reopen_gap。
+
+        口径（写死）：
+        - ``holding_days``：已平仓（buy_close/assign/settle_otm）逐笔持有天数；
+          ``trading_days`` 给了就按交易日序号差（研究口径），否则退回自然日并标 basis。
+        - ``collateral_days``：``Σ day_log.collateral``（元·天），即 ∫担保 dt 的日级积分。
+        - ``idle_days``：``day_log`` 中担保占用为 0 的交易日数（只数交易日）。
+        - ``reopen_gap``：同一标的前一笔平仓到下一笔开仓的间隔（天，同上 basis）。
+        """
+        from statistics import median
+
+        def _d(ts: str) -> str:
+            return str(ts or "")[:10]
+
+        tdays = [str(d)[:10] for d in (trading_days or []) if str(d)[:10]]
+        idx = {d: i for i, d in enumerate(sorted(set(tdays)))}
+        basis = "trading" if idx else "calendar"
+
+        def _span(a: str, b: str) -> float | None:
+            da, db = _d(a), _d(b)
+            if not da or not db:
+                return None
+            if idx and da in idx and db in idx:
+                return float(idx[db] - idx[da])
+            try:
+                from datetime import date
+                y1, m1, d1 = (int(x) for x in da.replace("/", "-").split("-"))
+                y2, m2, d2 = (int(x) for x in db.replace("/", "-").split("-"))
+                return float((date(y2, m2, d2) - date(y1, m1, d1)).days)
+            except (ValueError, TypeError):
+                return None
+
+        holds: list[float] = []
+        gaps: list[float] = []
+        open_since: dict[str, str] = {}
+        last_exit: dict[str, str] = {}
+        for f in self.fills:
+            act = f.get("action")
+            code = str(f.get("code") or "")
+            und = str(f.get("underlying") or "")
+            ts = str(f.get("ts") or "")
+            if act == "sell_open":
+                prev = last_exit.get(und)
+                if prev:
+                    g = _span(prev, ts)
+                    if g is not None and g >= 0:
+                        gaps.append(g)
+                open_since[code] = ts
+            elif act in ("buy_close", "assign", "settle_otm"):
+                since = open_since.pop(code, str(f.get("hold_ts") or ""))
+                if since:
+                    h = _span(since, ts)
+                    if h is not None and h >= 0:
+                        holds.append(h)
+                last_exit[und] = ts
+
+        def _agg(xs: list[float]) -> dict:
+            return {
+                "n": len(xs),
+                "sum": round(sum(xs), 2),
+                "mean": round(sum(xs) / len(xs), 4) if xs else None,
+                "median": round(median(xs), 4) if xs else None,
+                "max": round(max(xs), 2) if xs else None,
+            }
+
+        coll = [float(r.get("collateral") or 0.0) for r in self.day_log]
+        idle = sum(1 for r in self.day_log
+                   if float(r.get("collateral") or 0.0) <= 0
+                   and int(r.get("shorts") or 0) == 0)
+        return {
+            "basis": basis,
+            "observed_days": len(self.day_log),
+            "holding_days": _agg(holds),
+            "collateral_days": round(sum(coll), 2),
+            "collateral_days_unit": "元·天",
+            "idle_days": int(idle),
+            "reopen_gap_days": _agg(gaps),
+        }
+
     def check_consistency(self, tol: float = 0.02) -> dict:
         """``equity − initial == 已实现 + 浮盈 − 在仓开仓费`` 的自检（不参与决策）。
 
@@ -348,6 +512,10 @@ class PaperLedger:
             "equity": _round2(self.equity()),
             "realized": _round2(self.realized()),
             "unrealized": _round2(self.unrealized()),
+            "fee_basis": self.fee_basis,
+            "fee_open": round(float(self.fee_open), 4),
+            "fee_close": round(float(self.fee_close), 4),
+            "mult_default": int(self.mult),
             "return_pct": round((self.equity() / self.initial_cash - 1.0) * 100.0, 4),
             "shorts": [s.to_dict() for s in self.shorts.values()],
             "etf": [h.to_dict() for h in self.etf.values()],
@@ -366,11 +534,17 @@ class PaperLedger:
             "tick": float(self.tick),
             "fee_open": float(self.fee_open),
             "fee_close": float(self.fee_close),
+            "fee_basis": self.fee_basis,
+            "mult_by_code": {str(k): int(v) for k, v in self.mult_by_code.items()},
+            "mult_source_by_code": {str(k): str(v)
+                                    for k, v in self.mult_source_by_code.items()},
+            "day_log": [dict(r) for r in self.day_log],
             "fee_exercise_ratio": float(self.fee_exercise_ratio),
             "shorts": [
                 {"code": s.code, "underlying": s.underlying, "strike": s.strike,
                  "expiry": s.expiry, "qty": s.qty, "entry_px": s.entry_px,
-                 "entry_ts": s.entry_ts, "mult": s.mult, "entry_fee": s.entry_fee,
+                 "entry_ts": s.entry_ts, "mult": s.mult,
+                 "mult_source": s.mult_source, "entry_fee": s.entry_fee,
                  "mark_px": s.mark_px, "reason": s.reason}
                 for s in self.shorts.values()
             ],
@@ -386,19 +560,43 @@ class PaperLedger:
     def from_state(cls, state: dict | None) -> "PaperLedger":
         """从 ``to_state()`` 的输出恢复。残缺/非法的行跳过（不拿猜测补仓）。"""
         st = state if isinstance(state, dict) else {}
+        _fee_open = float(st.get("fee_open") if st.get("fee_open") is not None
+                          else FEE_OPEN_MEASURED)
+        _fee_close = float(st.get("fee_close") if st.get("fee_close") is not None
+                           else FEE_CLOSE_MEASURED)
+        # 旧状态（PR1/PR2 时期）未标 basis：费用不是实测口径就如实标 legacy，
+        # 不得睁眼标 measured —— 不同 basis 的结果以后不可相减。
+        _basis = st.get("fee_basis")
+        if not _basis:
+            _basis = (FEE_BASIS_MEASURED
+                      if (_fee_open == FEE_OPEN_MEASURED
+                          and _fee_close == FEE_CLOSE_MEASURED)
+                      else FEE_BASIS_LEGACY)
         ledger = cls(
             initial_cash=float(st.get("initial_cash") or SIM_CAPITAL_BASELINE),
             cash=float(st.get("cash") or 0.0),
             mult=int(st.get("mult") or DEFAULT_MULT),
             tick=float(st.get("tick") if st.get("tick") is not None else DEFAULT_TICK),
-            fee_open=float(st.get("fee_open") if st.get("fee_open") is not None
-                           else FEE_OPEN_PER_CONTRACT),
-            fee_close=float(st.get("fee_close") if st.get("fee_close") is not None
-                            else FEE_CLOSE_PER_CONTRACT),
+            fee_open=_fee_open,
+            fee_close=_fee_close,
+            fee_basis=str(_basis),
             fee_exercise_ratio=float(st.get("fee_exercise_ratio")
                                      if st.get("fee_exercise_ratio") is not None
                                      else FEE_EXERCISE_RATIO),
         )
+        for code, m in (st.get("mult_by_code") or {}).items():
+            try:
+                mv = int(m)
+            except (TypeError, ValueError):
+                continue
+            if mv > 0:
+                ledger.mult_by_code[str(code)] = mv
+        for code, s in (st.get("mult_source_by_code") or {}).items():
+            ledger.mult_source_by_code[str(code)] = str(s)
+        for row in (st.get("day_log") or []):
+            if isinstance(row, dict) and row.get("day"):
+                ledger.day_log.append(dict(row))
+        ledger.day_log.sort(key=lambda r: str(r.get("day") or ""))
         for row in st.get("shorts") or []:
             try:
                 sp = ShortPut(
@@ -407,6 +605,7 @@ class PaperLedger:
                     qty=int(row["qty"]), entry_px=float(row["entry_px"]),
                     entry_ts=str(row.get("entry_ts") or ""),
                     mult=int(row.get("mult") or ledger.mult),
+                    mult_source=str(row.get("mult_source") or "legacy_state"),
                     entry_fee=float(row.get("entry_fee") or 0.0),
                     mark_px=float(row.get("mark_px") or 0.0),
                     reason=str(row.get("reason") or ""),
@@ -434,12 +633,11 @@ class PaperLedger:
 
 
 def fee_of_premium(px: float, qty: int, mult: int = DEFAULT_MULT,
-                   fee_open: float = FEE_OPEN_PER_CONTRACT) -> float:
-    """卖出开仓手续费：按张计（用户口径），并受官方「7% × 权利金」上限约束。
+                   fee_open: float = FEE_OPEN_MEASURED) -> float:
+    """卖出开仓手续费：按张计（实测口径 = 0.00 元/张）。
 
-    OKX 线的教训是「费用口径错了整批结论作废」；A 股这边官方对卖方同样有
-    ``Min(名义 × 费率, 7% × 权利金)`` 的 cap，深虚值薄权利金时按张计反而更贵，
-    所以这里取「按张」为下限、不设 cap —— 用户明确给的是 1.2 元/张，先对齐
-    实付，真实账单出现偏差再校准。
+    OKX 线的教训是「费用口径错了整批结论作废」；A 股卖方实测卖开 0.00、买平 1.70
+    （持仓单为裸单样本，2026-11-29），所以这里默认取实测值。历史库里的 "1.2"
+    是早期假设值，只能作保守档（``FEE_BASIS_CONSERVATIVE``）并列对照，不得当实付。
     """
     return float(fee_open) * int(qty)

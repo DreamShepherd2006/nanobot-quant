@@ -12,9 +12,14 @@ from datetime import date
 import pytest
 
 from nanobot_quant.ashare.paper_ledger import (
+    FEE_CLOSE_CONSERVATIVE,
+    FEE_CLOSE_MEASURED,
+    FEE_OPEN_CONSERVATIVE,
+    FEE_OPEN_MEASURED,
     EtfHolding,
     PaperLedger,
     fee_of_premium,
+    fees_for_basis,
 )
 from nanobot_quant.ashare.paper_strategy import (
     PaperParams,
@@ -44,9 +49,10 @@ def test_sell_open_cashflow_and_collateral():
     assert r["ok"] is True
     # 成交价吃 bid：0.09 − 1 tick
     assert led.shorts["1001.SHO"].entry_px == pytest.approx(0.0899)
-    assert led.cash == pytest.approx(500_000 + 899.0 - 1.2)
+    assert led.cash == pytest.approx(500_000 + 899.0 - 0.0)   # 实测卖开 0.00
     assert led.collateral_locked() == pytest.approx(2.80 * MULT)
-    assert led.available_cash() == pytest.approx(500_897.8 - 28_000)
+    assert led.available_cash() == pytest.approx(500_899.0 - 28_000)
+    assert r["fill"]["fee_basis"] == "measured"
 
 
 def test_sell_open_rejects_when_collateral_short():
@@ -76,9 +82,9 @@ def test_buy_close_realized_matches_equity_delta():
                   expiry="20261223", qty=1, bar_close=0.09, ts="t1")
     r = led.buy_close(code="A", bar_close=0.04, ts="t2", reason="take_profit")
     assert r["ok"] is True
-    # (0.0899 − 0.0401) × 10000 − 1.2 − 1.7
-    assert r["fill"]["realized"] == pytest.approx(495.1)
-    assert led.equity() == pytest.approx(500_495.1)
+    # (0.0899 − 0.0401) × 10000 − 0.00（开仓）− 1.70（平仓）
+    assert r["fill"]["realized"] == pytest.approx(496.3)
+    assert led.equity() == pytest.approx(500_496.3)
     assert led.shorts == {}
     assert led.check_consistency()["ok"] is True
 
@@ -99,9 +105,9 @@ def test_settle_otm_collects_full_premium():
                   expiry="20261125", qty=1, bar_close=0.09, ts="t1")
     r = led.settle_expiry(code="A", settle_spot=2.85, ts="t2")
     assert r["ok"] is True and r["fill"]["action"] == "settle_otm"
-    assert r["fill"]["realized"] == pytest.approx(899.0 - 1.2)
+    assert r["fill"]["realized"] == pytest.approx(899.0)      # 实测开仓费 0.00
     assert led.etf == {}
-    assert led.equity() == pytest.approx(500_897.8)
+    assert led.equity() == pytest.approx(500_899.0)
     assert led.check_consistency()["ok"] is True
 
 
@@ -116,7 +122,7 @@ def test_settle_itm_assigns_etf_with_cost_basis():
     # 成本 = (行权价 × 面值 + 行权费) ÷ 份数
     assert h.cost_basis == pytest.approx((28_000 + 5.6) / 10_000)
     # 行权费已进成本，realized 只算权利金腿
-    assert r["fill"]["realized"] == pytest.approx(899.0 - 1.2)
+    assert r["fill"]["realized"] == pytest.approx(899.0)
     assert led.check_consistency()["ok"] is True
 
 
@@ -170,7 +176,13 @@ def test_snapshot_fields_present():
 
 
 def test_fee_helper_per_contract():
-    assert fee_of_premium(0.09, 3) == pytest.approx(3.6)
+    # 默认 = 实测口径（卖开 0.00）；旧 1.2 只能显式选保守档
+    assert fee_of_premium(0.09, 3) == pytest.approx(0.0)
+    assert fee_of_premium(0.09, 3, fee_open=FEE_OPEN_CONSERVATIVE) == pytest.approx(3.6)
+    assert (FEE_OPEN_MEASURED, FEE_CLOSE_MEASURED) == (0.0, 1.70)
+    assert (FEE_OPEN_CONSERVATIVE, FEE_CLOSE_CONSERVATIVE) == (1.20, 1.70)
+    with pytest.raises(ValueError):
+        fees_for_basis("nope")
 
 
 # ── 规则：选档 ────────────────────────────────────────────
@@ -204,7 +216,7 @@ def test_pick_put_filters_chain():
     ]
     pick = pick_put(chain, spot=2.85, today=TODAY, params=params)
     assert pick is not None
-    # 净收益率 = (bid×10000 − 1.2) ÷ (strike×10000)
+    # 净收益率 = (bid×10000 − 往返费 1.70) ÷ (strike×10000)
     y_low = net_yield_pct(2.70, 0.020)
     y_high = net_yield_pct(2.60, 0.015)
     assert pick["code"] == ("ok_low" if y_low >= y_high else "ok_high")
@@ -218,7 +230,7 @@ def test_pick_put_returns_none_when_nothing_qualifies():
 
 
 def test_pick_put_excludes_negative_net_premium():
-    # bid 太薄、扣 1.2 元手续费后为负 → 必须排除（fail-closed）
+    # bid 太薄、扣 1.70 元往返费后为负 → 必须排除（fail-closed）
     thin = _chain(strike=2.60, expiry="20261223", bid=0.00005)
     assert pick_put([thin], spot=2.85, today=TODAY) is None
 
@@ -276,7 +288,7 @@ def test_full_cycle_sell_assign_net_value():
     led.settle_expiry(code="A", settle_spot=2.70, ts="t2")
     # 接货当天按结算价计 ETF 市值
     eq = led.equity()
-    assert eq == pytest.approx(500_000 + 899.0 - 1.2 - 28_000 - 5.6 + 27_000)
+    assert eq == pytest.approx(500_000 + 899.0 - 0.0 - 28_000 - 5.6 + 27_000)
     # 与「行情继续跌到 2.60」对比：吃亏 1000 元/张
     led.mark_etf("510050.SH", 2.60)
     assert eq - led.equity() == pytest.approx(1_000.0)

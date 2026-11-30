@@ -23,7 +23,7 @@ from __future__ import annotations
 from datetime import date, datetime, timedelta, timezone
 from typing import Callable, Optional
 
-from .paper_strategy import (FEE_CLOSE_PER_CONTRACT, PaperParams, rank_puts)
+from .paper_strategy import PaperParams, rank_puts
 
 TICK_COST_YUAN = 1.0    # 1 tick 价差近似（元/张）。2026-11-22 盘口实测 1–3 tick，取下界
 CN = timezone(timedelta(hours=8))
@@ -119,11 +119,18 @@ def build_candidates(rows: list[dict], spot: float, today: Optional[date] = None
         strike = float(c.get("strike") or 0.0)
         bid = float(c.get("bid") or 0.0)
         dte = int(c.get("dte") or 0)
-        collateral = strike * p.mult
+        try:
+            m = int(c.get("mult") or p.mult)    # 逐合约乘数（510500 = 10,180）
+        except (TypeError, ValueError):
+            m = int(p.mult)
+        if m <= 0:
+            m = int(p.mult)
+        collateral = strike * m
         np_ = float(c.get("net_premium") or 0.0)
-        rt_cost = FEE_CLOSE_PER_CONTRACT + TICK_COST_YUAN
-        rt_pct = (np_ - rt_cost) / collateral * 100.0 if collateral > 0 else None
-        breakeven = rt_cost / (bid * p.mult) * 100.0 if bid > 0 else None
+        # net_premium 已扣往返手续费（实测 1.70）；这里再扣 tick 滲点才是「往返后」
+        friction = p.fee_round_trip + TICK_COST_YUAN
+        rt_pct = (np_ - TICK_COST_YUAN) / collateral * 100.0 if collateral > 0 else None
+        breakeven = friction / (bid * m) * 100.0 if bid > 0 else None
         ann = (float(c.get("net_yield_pct") or 0.0) * 365.0 / dte) if dte > 0 else None
         iv = c.get("iv")
         exp = str(c.get("expiry") or "")
@@ -152,6 +159,7 @@ def build_candidates(rows: list[dict], spot: float, today: Optional[date] = None
             "expiry": exp,
             "dte": dte,
             "bid": bid,
+            "mult": m,
             "iv": iv,
             "iv_pct": iv_pct,
             "iv_pct_approx": iv_pct_approx,
@@ -178,7 +186,8 @@ def build_candidates(rows: list[dict], spot: float, today: Optional[date] = None
             "min_distance_pct": p.min_distance_pct, "band_pct": p.band_pct,
             "max_per_underlying": p.max_per_underlying,
             "max_total": p.max_total, "force_close_dte": p.force_close_dte,
-            "fee_open": p.fee_open, "fee_close": FEE_CLOSE_PER_CONTRACT,
+            "fee_open": p.fee_open, "fee_close": p.fee_close,
+            "fee_basis": p.fee_basis, "fee_round_trip": p.fee_round_trip,
             "tick_cost": TICK_COST_YUAN, "mult": p.mult,
             "iv_pct_basis": "atm_put", "otm_basis": "spot", "iv_src": iv_src,
         },

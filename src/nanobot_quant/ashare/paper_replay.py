@@ -325,7 +325,12 @@ def run(etf: pd.DataFrame, contracts: dict[str, dict],
         initial: float, params: PaperParams, arm: str = "A",
         progress=None) -> dict:
     led = PaperLedger(initial_cash=initial, mult=params.mult,
-                      fee_open=params.fee_open)
+                      fee_open=params.fee_open, fee_close=params.fee_close,
+                      fee_basis=params.fee_basis,
+                      mult_by_code={c: int(m.get("mult") or params.mult)
+                                    for c, m in contracts.items()},
+                      mult_source_by_code={c: "contracts_snapshot"
+                                           for c in contracts})
     puts = {c: m for c, m in contracts.items() if m["type"] == "P" and c in closes}
     if not puts:
         raise ValueError("合约表里没有可用的 put（检查 contracts 的 type 列与分片覆盖）")
@@ -419,6 +424,8 @@ def run(etf: pd.DataFrame, contracts: dict[str, dict],
                     r = led.sell_open(code=pick["code"], underlying=underlying,
                                       strike=pick["strike"], expiry=pick["expiry"],
                                       qty=1, bar_close=float(pick["bid"]), ts=ts,
+                                      mult=int(pick.get("mult") or params.mult),
+                                      mult_source="contracts_snapshot",
                                       reason=f"buy9 setup={int(row['buy_setup_count'])}")
                     if r["ok"]:
                         stats["sell_open"] += 1
@@ -431,8 +438,11 @@ def run(etf: pd.DataFrame, contracts: dict[str, dict],
             snap = led.snapshot()
             daily.append({"date": today.isoformat(), "equity": snap["equity"],
                           "cash": snap["cash"], "open": len(led.shorts)})
+            led.record_day(today.isoformat())      # 循环效率统计的日级快照
 
-    return {"ledger": led, "stats": dict(stats), "daily": daily}
+    trading_days = [d["date"] for d in daily]
+    return {"ledger": led, "stats": dict(stats), "daily": daily,
+            "cycle": led.cycle_stats(trading_days=trading_days)}
 
 
 def _summary(res: dict, params: PaperParams, arm: str = ARM_A,
@@ -538,6 +548,7 @@ def _arm_row(arm: str, res: dict) -> dict:
         "stats": res["stats"],
         "consistency": led.check_consistency(),
         "daily": res["daily"],
+        "cycle": res.get("cycle") or {},
         "shorts": [s.to_dict() for s in led.shorts.values()],
         "fills_detail": list(led.fills),
     }
