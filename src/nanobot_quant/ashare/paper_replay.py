@@ -367,7 +367,7 @@ def run(etf: pd.DataFrame, contracts: dict[str, dict],
     # 只读、不建仓、不改账本 —— 用来把「无期权行情 / 无合规候选 / 空仓」三件事分开，
     # 否则期权数据覆盖之前的日子会被算成「拦：无合适合约」，空仓率也被抬到接近 100%。
     dq: dict[str, list[str]] = {"eligible": [], "no_candidate": [],
-                                "no_option": [], "signal": []}
+                                "no_option": [], "signal": [], "prem_gate": []}
 
     n = len(etf)
     for i in range(1, n):
@@ -440,9 +440,16 @@ def run(etf: pd.DataFrame, contracts: dict[str, dict],
                 stats["block_wave"] += 1
             else:
                 chain = _chain_at(puts, closes, t)
-                pick = pick_put(chain, spot, today, params)
+                # G2 最小权利金门（min_premium_ratio>0 时生效）：被它拦掉的档位
+                # 不计入候选，但要把「是门槛拦的」与「市场真没货」分开——
+                # 否则 0 成交看上去跟没信号一样。
+                g2: dict = {}
+                pick = pick_put(chain, spot, today, params, stats=g2)
                 if pick is None:
-                    stats["block_no_candidate"] += 1
+                    if g2.get("prem_gate"):
+                        stats["block_prem"] += 1
+                    else:
+                        stats["block_no_candidate"] += 1
                 else:
                     r = led.sell_open(code=pick["code"], underlying=underlying,
                                       strike=pick["strike"], expiry=pick["expiry"],
@@ -463,10 +470,16 @@ def run(etf: pd.DataFrame, contracts: dict[str, dict],
             # 日级探针（只读）：该交易日到底有没有可选合约
             day_s = today.isoformat()
             chain_probe = _chain_at(puts, closes, t)
+            g2p: dict = {}
             if not chain_probe:
                 dq["no_option"].append(day_s)
-            elif pick_put(chain_probe, spot, today, params) is None:
-                dq["no_candidate"].append(day_s)
+            elif pick_put(chain_probe, spot, today, params, stats=g2p) is None:
+                # 把「因 G2 权利金门槛而无候选」单独分类：门开时这些天不算可成交日，
+                # 但必须在报告里看得见，不能静默变成「这市场没货」。
+                if g2p.get("prem_gate"):
+                    dq["prem_gate"].append(day_s)
+                else:
+                    dq["no_candidate"].append(day_s)
             else:
                 dq["eligible"].append(day_s)
             snap = led.snapshot()
@@ -520,6 +533,7 @@ def _summary(res: dict, params: PaperParams, arm: str = ARM_A,
         f"| 拦：额度 | {st.get('block_quota', 0)} |",
         f"| 拦：同浪 | {st.get('block_wave', 0)} |",
         f"| 拦：无合适合约 | {st.get('block_no_candidate', 0)} |",
+        f"| 拦：权利金门槛（G2）| {st.get('block_prem', 0)} |",
         f"| 拦：资金不足 | {st.get('block_funds', 0)} |",
         f"| 拦：成交价非正 | {st.get('block_price', 0)} |",
         "",
@@ -561,6 +575,7 @@ def _summary(res: dict, params: PaperParams, arm: str = ARM_A,
             lines += [
                 f"- 可成交日（存在合规候选）：{cyc['eligible_days']} 天"
                 f" · 无合规候选：{cyc.get('no_candidate_days')} 天"
+                f" · 权利金门槛拦掉（G2）：{cyc.get('prem_gate_days') or 0} 天"
                 f" · 无期权行情：{cyc.get('no_option_days')} 天",
                 f"- 可成交日内空仓：{cyc.get('idle_days_eligible')} / {cyc['eligible_days']} 天"
                 f"（{_n(cyc.get('idle_rate_eligible_pct'))}%）",
@@ -669,6 +684,7 @@ def run_replay(*, etf_csv: str, opt_dirs, contracts_csv: str,
                tp: float | None = None, force_dte: int | None = None,
                min_dte: int | None = None, max_dte: int | None = None,
                dte_basis: str | None = None,
+               min_premium_ratio: float | None = None,
                start: str | None = None, end: str | None = None,
                progress=None) -> dict:
     """高层入口：校验 → 载入 → 裁剪 → 跑臂 → 结构化结果 + markdown。
@@ -676,6 +692,7 @@ def run_replay(*, etf_csv: str, opt_dirs, contracts_csv: str,
     参数 ``arms``：``a`` / ``b`` / ``both``。规则参数留空 = ``PaperParams`` 默认。
     ``dte_basis``：``calendar``（默认，自然日，零行为变化）/ ``trading``
     （工作日近似，B1 研究基准）—— 只影响本次回放，不写回实时账本配置。
+    ``min_premium_ratio``：G2 最小权利金门（净权利金 ÷ 往返成本 ≥ N）；留空/0 = 关。
     """
     for p in [etf_csv, contracts_csv, *([opt_dirs] if isinstance(opt_dirs, str) else opt_dirs)]:
         if not p or not os.path.exists(str(p)):
@@ -704,6 +721,16 @@ def run_replay(*, etf_csv: str, opt_dirs, contracts_csv: str,
             raise ValueError(
                 f"dte_basis 只能是 {' / '.join(DTE_BASES)}（收到 {dte_basis!r}）")
         kwargs["dte_basis"] = basis
+    if min_premium_ratio is not None:
+        try:
+            ratio = float(min_premium_ratio)
+        except (TypeError, ValueError):
+            raise ValueError(
+                f"min_premium_ratio 必须是数字（收到 {min_premium_ratio!r}）")
+        if ratio < 0 or ratio > 20:
+            raise ValueError(
+                f"min_premium_ratio 须在 0–20（0 = 关，收到 {ratio!r}）")
+        kwargs["min_premium_ratio"] = ratio
     params = PaperParams(**kwargs)
 
     def _prog(stage, done=0, total=0, arm=""):
@@ -782,6 +809,10 @@ def run_replay(*, etf_csv: str, opt_dirs, contracts_csv: str,
         " —— 该段买9 计入「拦：无合适合约」，**不进循环效率分母**",
         f"- 规则参数：止盈 {params.take_profit_pct:.0f}% · DTE 强平 ≤{params.force_close_dte} · "
         f"到期窗口 [{params.min_dte}, {params.max_dte}] · 每浪 {params.max_per_wave}",
+        (f"- G2 最小权利金门：**≥ {params.min_premium_ratio:g}× 往返成本**"
+         f"（往返成本 {params.round_trip_cost:.2f} 元/张 = 往返费 {params.fee_round_trip:.2f} + 2 tick）"
+         if float(params.min_premium_ratio or 0) > 0
+         else "- G2 最小权利金门：关（净权利金只要求 > 0）"),
         f"- DTE 口径：**{params.dte_basis}**"
         + ("（工作日计数、不认法定节假日 ⇒ 近似）" if params.dte_basis == "trading"
            else "（自然日，与 QMT 脚本同口径）"),
@@ -880,6 +911,12 @@ def resolve_inputs(body: dict, *, root: str | Path | None = None) -> dict:
                 out[k] = float(v) if k == "tp" else int(v)
             except (TypeError, ValueError):
                 raise ValueError(f"{k} 必须是数字（收到 {v!r}）")
+    v = body.get("min_premium_ratio")
+    if v not in (None, ""):
+        try:
+            out["min_premium_ratio"] = float(v)
+        except (TypeError, ValueError):
+            raise ValueError(f"min_premium_ratio 必须是数字（收到 {v!r}）")
     db = body.get("dte_basis")
     if db not in (None, ""):
         db = str(db).strip().lower()
@@ -1030,6 +1067,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--max-dte", type=int, default=None)
     ap.add_argument("--dte-basis", choices=list(DTE_BASES), default=None,
                     help="DTE 口径：calendar（默认，自然日）/ trading（工作日近似）")
+    ap.add_argument("--prem", type=float, default=None,
+                    help="G2 最小权利金倍数（净权利金 ÷ 往返成本）；0/留空 = 关")
     ap.add_argument("--start", default="", help="YYYY-MM-DD（含）")
     ap.add_argument("--end", default="", help="YYYY-MM-DD（含）")
     ap.add_argument("--out", default="", help="写 markdown 到该路径（默认打印）")
@@ -1043,6 +1082,7 @@ def main(argv: list[str] | None = None) -> int:
             underlying=a.underlying, initial=a.initial, arms=a.arm,
             tp=a.tp, force_dte=a.force_dte, min_dte=a.min_dte, max_dte=a.max_dte,
             dte_basis=a.dte_basis,
+            min_premium_ratio=a.prem,
             start=a.start or None, end=a.end or None,
             progress=_cli_progress)
     except ValueError as e:

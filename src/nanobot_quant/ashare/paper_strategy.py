@@ -26,6 +26,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date
+from typing import Optional
 
 from .exit_rules import (
     DTE_BASES,
@@ -50,6 +51,12 @@ DEFAULT_MULT = 10_000
 FEE_OPEN_PER_CONTRACT = FEE_OPEN_MEASURED
 FEE_CLOSE_PER_CONTRACT = FEE_CLOSE_MEASURED
 
+# 单边 tick 价差近似（元/张）：2026-11-22 盘口实测虚值/ATM 1–3 tick，取下界。
+# 账本成交价按「卖出吃 bid(=close−tick)、买回吃 ask(=close+tick)」记账，故**往返**
+# 成本里含 2 个 tick。510500 的真实 tick 是 1.018 元/张（0.0001×10180），这里按
+# 1.0 近似——误差 1.8%，比盘口样本本身的离散度小一个量级。
+TICK_COST_YUAN = 1.0
+
 
 @dataclass
 class PaperParams:
@@ -61,6 +68,11 @@ class PaperParams:
     dte_basis: str = "calendar"      # DTE 口径：calendar（默认，零行为变化）/ trading（工作日近似，B1 研究基准）
     min_distance_pct: float = 5.0    # 虚值硬过滤：strike <= spot × (1 − 5%)
     band_pct: float = 12.0           # 候选扫描带（spot ± 12%，与盘口采集口径一致）
+    # G2 最小权利金门（2026-12-01 移植自 QMT v5_6 的 prem 门）：
+    # 净权利金 ÷ 往返成本 >= N 才允许开仓；0 = 关（默认，零行为变化）。
+    # 往返成本 = 往返手续费 + 2×tick（与账本实际扣减同源），见 ``round_trip_cost``。
+    # 这里只做**功能**；N 取多少（QMT 预设 P1=0 / P2=3 / P3=4）留给参数优化阶段裁决。
+    min_premium_ratio: float = 0.0
     # 张数
     max_per_underlying: int = 3
     max_total: int = 6
@@ -79,6 +91,22 @@ class PaperParams:
     def fee_round_trip(self) -> float:
         """往返手续费（元/张）——选档与 breakeven 必须用往返值，不能只用开仓费。"""
         return float(self.fee_open) + float(self.fee_close)
+
+    @property
+    def round_trip_cost(self) -> float:
+        """往返成本（元/张）= 往返手续费 + 2 × 单边 tick。
+
+        与账本记账同源：卖出吃 bid（=close−tick）、买回吃 ask（=close+tick），
+        所以往返真实摩擦是 2 个 tick；G2 权利金门必须按这个数算，不能只拿手续费比。
+        """
+        return self.fee_round_trip + 2.0 * TICK_COST_YUAN
+
+    def premium_ratio_of(self, net_prem: float) -> Optional[float]:
+        """净权利金 ÷ 往返成本（倍数）。成本非正 → None（调用方 fail-closed）。"""
+        cost = self.round_trip_cost
+        if cost <= 0:
+            return None
+        return float(net_prem) / cost
 
     @classmethod
     def from_fee_basis(cls, basis: str, **kw) -> "PaperParams":
@@ -101,6 +129,15 @@ class PaperParams:
         if str(self.dte_basis) not in DTE_BASES:
             raise ValueError(
                 f"未知 dte_basis={self.dte_basis!r}，可选：" + " / ".join(DTE_BASES))
+        try:
+            ratio = float(self.min_premium_ratio)
+        except (TypeError, ValueError):
+            raise ValueError(
+                f"min_premium_ratio={self.min_premium_ratio!r} 非法，"
+                "须是 0–20 的数字（0 = 关）")
+        if ratio < 0 or ratio > 20:
+            raise ValueError(
+                f"min_premium_ratio={self.min_premium_ratio!r} 越界，须在 0–20（0 = 关）")
 
 
 # ``days_to_expiry`` 的唯一实现在 exit_rules（上面 import + re-export）：
@@ -124,7 +161,8 @@ def net_yield_pct(strike: float, bid: float, mult: int = DEFAULT_MULT,
 
 
 def rank_puts(chain: list[dict], spot: float, today: date,
-              params: PaperParams | None = None) -> list[dict]:
+              params: PaperParams | None = None,
+              stats: dict | None = None) -> list[dict]:
     """全部通过选档过滤的卖出 put 候选，按净收益率降序（同分保持入参顺序）。
 
     这是选档规则的**唯一实现** —— ``pick_put()`` 只是取它的第一项，页面
@@ -134,10 +172,17 @@ def rank_puts(chain: list[dict], spot: float, today: date,
     ``bid``（缺失或非正会被跳过）。函数不修改入参，返回项带 ``dte``（生效口径）/
     ``dte_calendar`` / ``dte_trading`` / ``dte_basis`` / ``net_premium`` /
     ``net_yield_pct`` —— 两套 DTE 都带出来，方便台账双记与事后核对。
+
+    ``min_premium_ratio`` > 0 时启用 G2 最小权利金门（净权利金 ÷ 往返成本 ≥ N）。
+    被这道门拦掉的档位不计入返回列表，但**计入** ``stats["prem_gate"]``（可选出参，
+    调用方把它写进拒绝统计/报告，不静默）。启用时返回项额外带 ``premium_ratio`` /
+    ``round_trip_cost``，页面据此把「差多少倍」显示出来。
     """
     p = params or PaperParams()
     if not chain or not spot or spot <= 0:
         return []
+    gate = float(p.min_premium_ratio or 0.0)
+    rt_cost = float(p.round_trip_cost)
     floor_strike = float(spot) * (1.0 - p.min_distance_pct / 100.0)
     band_abs = float(spot) * p.band_pct / 100.0
     out: list[tuple[float, int, dict]] = []
@@ -173,9 +218,16 @@ def rank_puts(chain: list[dict], spot: float, today: date,
         np_ = net_premium(bid, c_mult, fee_rt)
         if np_ <= 0:                       # 扣费后不赚钱的合约一律排除（fail-closed）
             continue
+        ratio = (np_ / rt_cost) if rt_cost > 0 else None
+        if gate > 0 and (ratio is None or ratio < gate):
+            if stats is not None:
+                stats["prem_gate"] = int(stats.get("prem_gate") or 0) + 1
+            continue
         y = net_yield_pct(strike, bid, c_mult, fee_rt)
         out.append((y, i, dict(c, dte=dte, dte_calendar=dte_cal, dte_trading=dte_trd,
                                dte_basis=basis, mult=c_mult, fee_round_trip=fee_rt,
+                               round_trip_cost=round(rt_cost, 2),
+                               premium_ratio=(round(ratio, 3) if ratio is not None else None),
                                net_premium=round(np_, 2),
                                net_yield_pct=round(y, 4))))
     # 降序、稳定：同分保持入参顺序 —— 与旧 pick_put 的「首个最大值」语义逐位一致
@@ -184,9 +236,10 @@ def rank_puts(chain: list[dict], spot: float, today: date,
 
 
 def pick_put(chain: list[dict], spot: float, today: date,
-             params: PaperParams | None = None) -> dict | None:
+             params: PaperParams | None = None,
+             stats: dict | None = None) -> dict | None:
     """从链上选一张卖出 put。返回带 ``net_yield_pct`` 的候选 dict，无合适则 None。"""
-    ranked = rank_puts(chain, spot, today, params)
+    ranked = rank_puts(chain, spot, today, params, stats)
     return ranked[0] if ranked else None
 
 
