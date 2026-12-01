@@ -471,6 +471,26 @@ def _mid(q: dict) -> float:
     return bid or ask or float(q.get("last") or 0.0)
 
 
+def _progress(df) -> dict:
+    """当根 TD 计数读数 —— 仅供页面显示「买9 4/9」进度，不参与判定。"""
+    out = {"setup": 0, "cd": 0}
+    try:
+        if df is None or not len(df):
+            return out
+        if "buy_setup_count" in df.columns:
+            out["setup"] = int(df["buy_setup_count"].iloc[-1])
+        if "buy_countdown_count" in df.columns:
+            out["cd"] = int(df["buy_countdown_count"].iloc[-1])
+    except Exception:       # noqa: BLE001 — 展示字段坏了不影响入场
+        pass
+    return out
+
+
+def _entry_need(prof) -> int:
+    """该 profile 的入场阈值（页面「N/9」或「N/13」用）。"""
+    return CD_ENTRY_COUNT if getattr(prof, "signal", "buy9") == "cd13" else ENTRY_COUNT
+
+
 def _quotes(codes: list[str]) -> dict[str, dict]:
     """批量取盘口（失败返回空 dict —— 行情失败不该让整轮崩掉）。"""
     codes = [c for c in dict.fromkeys(codes) if c]
@@ -526,6 +546,14 @@ class PaperRunner(LiveRunnerBase):
         cfg = cfg or load_config()
         now = datetime.now(CN)
         if not tape.in_session(now):
+            # 只写一次标记：页面据此显示「非交易时段待命」而不是复用上一轮结论
+            try:
+                st = load_state()
+                if st["meta"].get("in_session") is not False:
+                    st["meta"]["in_session"] = False
+                    save_state(st)
+            except Exception:       # noqa: BLE001 — 页面提示用，不阻塞循环
+                pass
             return {"skipped": "非交易时段"}
 
         st = load_state()
@@ -577,6 +605,16 @@ class PaperRunner(LiveRunnerBase):
 
         st["meta"]["rounds"] = int(st["meta"].get("rounds") or 0) + 1
         st["meta"]["last_round"] = ts
+        st["meta"]["in_session"] = True
+        # 最近一轮「为何没开仓」：每标判定 + 拦因计数 + 最近低9/尝试开仓时刻（C190，纯可观测）
+        st["meta"]["last_round_detail"] = {
+            "ts": ts,
+            "in_session": True,
+            "arms": {arm: {"decisions": r.get("decisions") or {},
+                            "rejects": r.get("rejects") or {},
+                            "seen": r.get("seen") or {}}
+                     for arm, r in out["arms"].items()},
+        }
         save_state(st)
 
         snap = pl.PaperLedger.from_state(st["ledger"]).snapshot()
@@ -590,9 +628,25 @@ class PaperRunner(LiveRunnerBase):
                  today: date, after_close: bool, ts: str) -> dict:
         """单臂一轮：mark → 出场 → 同浪清理 → 入场。两臂只差出场判定。"""
         out: dict[str, Any] = {"arm": arm, "label": ps.ARM_LABELS.get(arm, arm),
-                               "actions": [], "equity": None, "open": 0}
+                               "actions": [], "equity": None, "open": 0,
+                               "decisions": {}, "rejects": {}}
         wave = meta.setdefault("wave_open", {})
         last_bar = meta.setdefault("last_bar", {})
+        seen = meta.setdefault("seen", {})       # 每标的：最近低9 / 最近尝试开仓时刻
+        decisions: dict[str, Any] = out["decisions"]
+        rejects: dict[str, int] = out["rejects"]
+
+        def _reject(code: str, sym: str, reason: str, **extra) -> None:
+            """记一次拦截（只加可观测性，不改入场判定）。"""
+            rejects[code] = rejects.get(code, 0) + 1
+            rec = {"action": "skip", "symbol": sym, "arm": arm,
+                   "code": code, "reason": reason}
+            rec.update(extra)
+            out["actions"].append(rec)
+            decisions[sym] = {"action": "skip", "code": code, "reason": reason,
+                              "ts": ts, "setup": extra.get("setup"),
+                              "cd": extra.get("cd"), "need": extra.get("need")}
+
 
         # ① mark（盘口 mid 优先，取不到保留上次价）
         qs = _cached_quotes(qcache, list(led.shorts.keys()))
@@ -662,22 +716,27 @@ class PaperRunner(LiveRunnerBase):
         for sym, df in frames.items():
             prof = pp.profile_of(sym, params)
             eff = pp.apply_to(params, prof)
+            prog = _progress(df)
             sig = self._first_cross(df, last_bar, sym, prof)
             if sig is None:
+                decisions[sym] = {"action": "no_signal", "ts": ts,
+                                  "setup": prog["setup"], "cd": prog["cd"],
+                                  "need": _entry_need(prof)}
                 continue
+            seen[sym] = dict(seen.get(sym) or {}, last_signal_ts=ts)
             spot = spots.get(sym) or 0.0
             if spot <= 0:
+                _reject("no_spot", sym, "取不到标的现价", **prog)
                 continue
             if eff.max_per_wave > 0 and wave.get(sym):
-                out["actions"].append({"action": "skip", "symbol": sym, "arm": arm,
-                                       "reason": "同浪门：本浪已开过仓"})
+                _reject("wave_gate", sym, "同浪门：本浪已开过仓", **prog)
                 continue
             ok, why = ps.can_open([{"underlying": s.underlying}
                                    for s in led.shorts.values()], sym, eff)
             if not ok:
-                out["actions"].append({"action": "skip", "symbol": sym, "arm": arm,
-                                       "reason": why})
+                _reject("quota", sym, why, **prog)
                 continue
+            seen[sym] = dict(seen.get(sym) or {}, last_attempt_ts=ts)
             chain = None if pp.needs_delta(prof) else chains.get(sym)
             if chain is None:
                 chain = self._chain(sym, spot, today, qcache,
@@ -685,8 +744,7 @@ class PaperRunner(LiveRunnerBase):
                 chains[sym] = chain
             pick = ps.pick_put(chain, spot, today, eff)
             if not pick:
-                out["actions"].append({"action": "skip", "symbol": sym, "arm": arm,
-                                       "reason": f"无合适合约（候选 {len(chain)}）"})
+                _reject("no_contract", sym, f"无合适合约（候选 {len(chain)}）", **prog)
                 continue
             r = led.sell_open(
                 code=str(pick["code"]), underlying=sym, strike=float(pick["strike"]),
@@ -699,6 +757,10 @@ class PaperRunner(LiveRunnerBase):
             )
             if r.get("ok"):
                 wave[sym] = True
+                seen[sym] = dict(seen.get(sym) or {}, last_open_ts=ts)
+                decisions[sym] = {"action": "sell_open", "ts": ts,
+                                  "code": pick["code"],
+                                  "yield_pct": pick.get("net_yield_pct")}
                 out["actions"].append({"action": "sell_open", "symbol": sym, "arm": arm,
                                        "code": pick["code"],
                                        "yield_pct": pick.get("net_yield_pct"),
@@ -710,11 +772,15 @@ class PaperRunner(LiveRunnerBase):
                           f"{sig.get('count')} spot={spot:.3f} "
                           f"y={pick.get('net_yield_pct')}%")
             else:
-                out["actions"].append({"action": "skip", "symbol": sym, "arm": arm,
-                                       "reason": r.get("reason")})
+                why = str(r.get("reason") or "")
+                code = ("no_cash" if "担保不足" in why else
+                        "no_quote" if "成交价非正" in why else
+                        "already_open" if "已有持仓" in why else "open_fail")
+                _reject(code, sym, why or "开仓被拒", **prog)
 
         out["equity"] = led.snapshot()["equity"]
         out["open"] = len(led.shorts)
+        out["seen"] = seen
         # 循环效率日级快照（同一天幂等覆盖；保证 idle_days/collateral_days 有分母）
         led.record_day(str(ts)[:10])
         return out
@@ -880,6 +946,11 @@ def state(limit_fills: int = FILLS_KEEP) -> dict:
         "arms": arms,
         "events": RUNNER.load_events(20),
         "meta": {k: v for k, v in (st.get("meta") or {}).items() if k != "last_bar"},
+        # 最近一轮「为何没开仓」（C190）：ts / in_session / per-arm decisions+rejects+seen
+        "last_round": (st.get("meta") or {}).get("last_round_detail") or {
+            "ts": (st.get("meta") or {}).get("last_round"),
+            "in_session": (st.get("meta") or {}).get("in_session"),
+        },
         "error": err,
     }
 
