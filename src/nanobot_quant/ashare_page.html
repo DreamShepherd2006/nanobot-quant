@@ -94,6 +94,7 @@
     <label class="chk" title="D 方案：TD 高9 且该仓浮盈才买回，浮亏不主动平；DTE ≤ 5 强平两臂都保留。默认关（新增选项一律默认关闭）。"><input type="checkbox" id="pp-arm-b"> 臂 B（D 方案：高9 + 浮盈）</label>
     <div class="fld">心跳（秒）<input type="number" id="pp-interval" min="30" max="1800" step="10"></div>
     <div class="fld">初始资金（元）<input type="number" id="pp-cash" min="1000" step="10000"></div>
+    <div class="fld" title="G2 最小权利金门：净权利金 ÷ 往返成本（往返费 + 2 tick）≥ N 才开仓；0 = 关。只影响新开仓，不动存量持仓；报表里的「拦：权利金门槛」会显示它拦了多少次。">最小权利金倍数（0=关）<input type="number" id="pp-prem" min="0" max="20" step="0.5"></div>
     <button id="pp-save">保存并应用</button>
     <button class="ghost" id="pp-round">立即跑一轮</button>
     <button class="ghost" id="pp-reset">重置账本</button>
@@ -136,6 +137,7 @@
         <option value="calendar">日历日（自然日）</option>
         <option value="trading">交易日（工作日近似）</option>
       </select></div>
+      <div class="fld" title="G2 最小权利金门：净权利金 ÷ 往返成本（往返手续费 + 2 tick）≥ N 才允许开仓；0 = 关（默认）。功能已就位，N 取多少留给参数优化阶段裁决。">最小权利金倍数（0=关）<input type="number" id="rp-prem" min="0" max="20" step="0.5" value="0"></div>
       <button id="rp-go">开始回放</button>
       <button class="ghost" id="rp-ds-refresh">🔄 刷新数据集</button>
       <span id="rp-msg"></span>
@@ -170,7 +172,7 @@
     <div id="oc-iv" style="margin-top:12px">加载中…</div>
     <div class="hint">
       <b>链</b>：新浪实时盘口 + put-call parity 隐含远期 F 自算 IV（<b>不用</b>新浪 IV 字段 —— 实测失真且方向不一）；报价单位元/份，1 张 = 报价 × 10,000。<br>
-      <b>候选</b>：选档规则与模拟账本同一份（DTE 窗口 → 虚值门槛 → 净权利金>0 → 按净收益率排序）；★ 行是自动线此刻会选的那张，可能落在别的到期档（表下会提示）。<br>
+      <b>候选</b>：选档规则与模拟账本同一份（DTE 窗口 → 虚值门槛 → 净权利金>0 → G2 最小权利金门（开时）→ 按净收益率排序）；★ 行是自动线此刻会选的那张，可能落在别的到期档（表下会提示）。<br>
       <b>分位</b>：QMT 历史 1m 自算，样本<b>按交易日计</b>（分钟高度自相关，不能当独立样本）；30d 常数期限 IV = 相邻到期线性插值，<b>不外推</b>。<br>
       现役月默认最近到期；休市时链显示上次快照（不重拉），分位不受影响。
     </div>
@@ -576,6 +578,7 @@ function renderPaper(j) {
     $('pp-arm-b').checked = !!cfg.second_arm;
     $('pp-interval').value = cfg.interval_s;
     $('pp-cash').value = cfg.initial_cash;
+    $('pp-prem').value = ((cfg.params || {}).min_premium_ratio ?? 0);
     ppLoaded = true;
   }
 }
@@ -593,6 +596,7 @@ $('pp-save').onclick = async () => {
       second_arm: $('pp-arm-b').checked,
       interval_s: Number($('pp-interval').value),
       initial_cash: Number($('pp-cash').value),
+      params: { min_premium_ratio: Number($('pp-prem').value || 0) },
     });
     $('pp-msg').innerHTML = '<span class="ok">已保存并应用</span>';
     ppLoaded = false;
@@ -725,6 +729,7 @@ async function startReplay() {
     initial: Number($('rp-initial').value),
     arms: $('rp-arms').value,
     dte_basis: $('rp-dte-basis').value || '',
+    min_premium_ratio: $('rp-prem').value === '' ? '' : Number($('rp-prem').value),
     start: $('rp-start').value || '',
     end: $('rp-end').value || '',
   };
@@ -813,6 +818,7 @@ function renderReplayResult(p) {
           : '（可成交日 ' + cyc.eligible_days + ' 天中空仓 ' + (cyc.idle_days_eligible || 0)
             + ' 天' + (cyc.idle_rate_eligible_pct === null || cyc.idle_rate_eligible_pct === undefined
               ? '' : ' · ' + cyc.idle_rate_eligible_pct + '%') + '）')
+        + (cyc.prem_gate_days ? ' · 权利金门槛拦掉 ' + cyc.prem_gate_days + ' 天（G2）' : '')
         + (cyc.signal_days === null || cyc.signal_days === undefined ? ''
           : ' · 有买9 信号 ' + cyc.signal_days + ' 天')
         + ' · 重开间隔中位 ' + num(rg.median) + ' 天（n=' + (rg.n || 0) + '）</div>';
@@ -1001,7 +1007,12 @@ function renderCand(j) {
     + ' <span class="hint">DTE ' + (P.min_dte ?? '—') + '–' + (P.max_dte ?? '—')
     + ' · 虚值 ≥' + (P.min_distance_pct ?? '—') + '% · 带 ±' + (P.band_pct ?? '—') + '%'
     + ' · 额度 ' + (P.max_per_underlying ?? '—') + '/标的 · ' + (P.max_total ?? '—') + '/总'
-    + ' · 开仓费 ' + (P.fee_open ?? '—') + ' 元/张 · ★ = 自动线此刻会选的那张</span></div>';
+    + ' · 开仓费 ' + (P.fee_open ?? '—') + ' 元/张'
+    + ' · G2 权利金 ' + (Number(P.min_premium_ratio || 0) > 0
+        ? '≥ ' + P.min_premium_ratio + '×（往返成本 ' + (P.round_trip_cost ?? '—') + ' 元/张'
+          + (P.g2_blocked ? '，拦 ' + P.g2_blocked + ' 档' : '') + '）'
+        : '关')
+    + ' · ★ = 自动线此刻会选的那张</span></div>';
   const otherExp = c.pick_other_expiry
     ? '<div class="warn" style="margin-top:6px">自动线此刻选的是 <b>' + c.pick
       + '</b>（到期 ' + c.pick_other_expiry + '），切到那个到期档才能看到它。</div>'
@@ -1023,9 +1034,11 @@ function renderCand(j) {
   let html = '<div style="overflow-x:auto"><table style="margin-top:6px;white-space:nowrap">'
     + '<thead><tr class="l"><th>行权价</th><th>到期</th><th>买价</th><th>净权利金</th>'
     + '<th>担保额</th><th>净收益率</th><th>年化</th><th>Δ</th><th>虚值%</th>'
-    + '<th>IV%</th><th>ATM分位</th><th>往返后</th><th>打平回落</th><th>可开</th></tr></thead><tbody>';
+    + '<th>IV%</th><th>ATM分位</th><th>往返后</th><th>打平回落</th><th>权利金倍数</th><th>可开</th></tr></thead><tbody>';
   rows.forEach(r => {
-    html += '<tr class="' + (r.pick ? 'oc-atm' : '') + '">'
+    const g2bad = (r.g2_ok === false);
+    html += '<tr class="' + (r.pick ? 'oc-atm' : '') + '"'
+      + (g2bad ? ' style="opacity:.45"' : '') + '>'
       + '<td class="oc-k" style="text-align:left;padding-left:8px">'
         + (r.pick ? '★ ' : '') + Number(r.strike).toFixed(3) + '</td>'
       + '<td>' + String(r.expiry || '').slice(4) + '<span class="hint"> ' + (r.dte ?? '—') + 'D</span></td>'
@@ -1042,11 +1055,15 @@ function renderCand(j) {
           : (r.iv_pct_approx ? '≈' : '') + num(r.iv_pct, 0)) + '</td>'
       + '<td>' + pctv(r.round_trip_pct, 3) + '</td>'
       + '<td>' + pctv(r.breakeven_drop_pct, 2) + '</td>'
+      + '<td>' + (r.premium_ratio === null || r.premium_ratio === undefined
+          ? '—'
+          : (g2bad ? '⛔ ' : '') + num(r.premium_ratio, 2) + '×') + '</td>'
       + '<td>' + armTxt(r.arms) + '</td></tr>';
   });
   html += '</tbody></table></div>' + otherExp
     + '<div class="hint" style="margin-top:4px">净收益率（排序依据）= (买价×10000 − 往返费) ÷ 担保额；'
      + '往返后再扣 1 tick 价差；虚值% 按现货算（与 ≥ 门槛同源）；'
+     + '<b>权利金倍数</b> = 净权利金 ÷ 往返成本（往返费 + 2 tick）—— G2 门开启时不到阈值的行标 ⛔ 并淡化（仍显示，方便看被拦的是哪些档）；'
      + '<b>DTE 口径</b>：' + (P.dte_basis === 'trading'
          ? '<b class="warn">交易日</b>（工作日计数、不认法定节假日 ⇒ 近似值）'
          : '日历日（自然日）')

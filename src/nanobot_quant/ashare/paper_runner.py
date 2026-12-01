@@ -248,7 +248,13 @@ def load_config() -> dict:
 
 
 def save_config(**kw) -> dict:
-    cfg = _normalize({**load_config(), **{k: v for k, v in kw.items() if v is not None}})
+    cur = load_config()
+    # params 走深合并：调用方（页面 / API）只传改动项时必须保留其它规则参数，
+    # 否则「只改 min_premium_ratio」会把你此前调过的 min_dte 等一并顶回默认值。
+    incoming = kw.get("params")
+    if isinstance(incoming, dict):
+        kw["params"] = {**(cur.get("params") or {}), **incoming}
+    cfg = _normalize({**cur, **{k: v for k, v in kw.items() if v is not None}})
     _atomic_write_json(_cfg_path(), cfg)
     return cfg
 

@@ -22,12 +22,15 @@ IV 分位查表回调），渲染输出。
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from typing import Callable, Optional
 
-from .paper_strategy import PaperParams, rank_puts
+from .paper_strategy import PaperParams, TICK_COST_YUAN, rank_puts
 
-TICK_COST_YUAN = 1.0    # 1 tick 价差近似（元/张）。2026-11-22 盘口实测 1–3 tick，取下界
+# TICK_COST_YUAN 的唯一实现在 paper_strategy（账本与页面同一份成本口径），
+# 这里只 import 使用 —— 不得在页面侧再定义一份，否则「往返后收益率」会与
+# G2 权利金门的分母漂移。
 CN = timezone(timedelta(hours=8))
 ARM_LABELS = {"A": "A", "B": "B"}
 
@@ -104,7 +107,15 @@ def build_candidates(rows: list[dict], spot: float, today: Optional[date] = None
     today = today or cn_today()
     puts = [r for r in (rows or [])
             if str(r.get("right") or "").upper() == "P"]
-    ranked = rank_puts(puts, spot, today, p)
+    # 展示池 vs 决策池：G2 权利金门开时，页面仍需看见「被拦掉的档位及其倍数」
+    # （否则用户只会看到候选表突然变空、不知道是门槛还是市场没货）——所以
+    # 展示池用不带门槛的副本跑一遍，决策池（pick）用真实参数。
+    gate = float(p.min_premium_ratio or 0.0)
+    show_params = replace(p, min_premium_ratio=0.0) if gate > 0 else p
+    ranked_show = rank_puts(puts, spot, today, show_params)
+    g2_stats: dict = {}
+    ranked = (rank_puts(puts, spot, today, p, stats=g2_stats)
+              if gate > 0 else ranked_show)
     pick = ranked[0] if ranked else None
     pick_code = str(pick.get("code") or "") if pick else ""
     pick_expiry = str(pick.get("expiry") or "") if pick else ""
@@ -114,7 +125,7 @@ def build_candidates(rows: list[dict], spot: float, today: Optional[date] = None
                     tuple[Optional[float], Optional[float], bool]] = {}
 
     out = []
-    for c in ranked:
+    for c in ranked_show:
         code = str(c.get("code") or "")
         if expiry and str(c.get("expiry") or "") != expiry:
             continue
@@ -172,6 +183,11 @@ def build_candidates(rows: list[dict], spot: float, today: Optional[date] = None
             "otm_pct": otm_pct,
             "net_premium": np_,
             "net_yield_pct": c.get("net_yield_pct"),
+            "round_trip_cost": c.get("round_trip_cost"),
+            "premium_ratio": c.get("premium_ratio"),
+            "g2_ok": (None if gate <= 0 else (
+                c.get("premium_ratio") is not None
+                and float(c.get("premium_ratio")) >= gate)),
             "annual_pct": ann,
             "collateral": collateral,
             "round_trip_pct": rt_pct,
@@ -195,5 +211,8 @@ def build_candidates(rows: list[dict], spot: float, today: Optional[date] = None
             "tick_cost": TICK_COST_YUAN, "mult": p.mult,
             "iv_pct_basis": "atm_put", "otm_basis": "spot", "iv_src": iv_src,
             "dte_basis": p.dte_basis,
+            "min_premium_ratio": p.min_premium_ratio,
+            "round_trip_cost": round(p.round_trip_cost, 2),
+            "g2_blocked": int(g2_stats.get("prem_gate") or 0),
         },
     }

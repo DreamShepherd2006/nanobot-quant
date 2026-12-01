@@ -290,3 +290,24 @@ def test_handlers_register_paper_routes():
         assert f'@app.get("{path}")' in src or f'@app.post("{path}")' in src, path
     # 启动时同步（enabled=true 自动恢复）
     assert "pr.sync()" in src
+
+
+# ── G2 最小权利金门的参数持久化（2026-12-01） ─────────────────
+
+def test_params_deep_merge_keeps_other_overrides(_tmp_storage):
+    """只改 min_premium_ratio 不得把你此前调过的其它规则参数顶回默认值。"""
+    pr.save_config(params={"min_dte": 10, "max_dte": 30})
+    cfg = pr.save_config(params={"min_premium_ratio": 3.0})
+    p = cfg["params"]
+    assert p["min_premium_ratio"] == pytest.approx(3.0)
+    assert p["min_dte"] == 10 and p["max_dte"] == 30   # 未被覆盖
+
+
+def test_default_config_has_gate_off(_tmp_storage):
+    p = pr.load_config()["params"]
+    assert p["min_premium_ratio"] == 0.0              # 默认关 → 零行为变化
+
+
+def test_invalid_ratio_rejected_on_save(_tmp_storage):
+    with pytest.raises(ValueError):
+        pr.save_config(params={"min_premium_ratio": 99})

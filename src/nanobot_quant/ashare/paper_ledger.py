@@ -438,7 +438,8 @@ class PaperLedger:
 
         ``day_quality``（可选，回放侧日级探针给的分类）
         ------------------------------------------------
-        - ``eligible`` / ``no_candidate`` / ``no_option`` / ``signal``：交易日字符串列表。
+        - ``eligible`` / ``no_candidate`` / ``no_option`` / ``signal`` / ``prem_gate``：
+          交易日字符串列表（``prem_gate`` = 当日有合约、但全被 G2 最小权利金门拦下）。
         - 给了就额外输出 ``eligible_days`` / ``idle_days_eligible`` / ``idle_rate_eligible_pct``
           等字段：**空仓率的分母只算「存在合规候选」的交易日**。不这么做的话，期权数据
           覆盖之前的日子（没有可选合约）会被算成「空仓」，把空仓率抬到接近 100% ——
@@ -517,6 +518,7 @@ class PaperLedger:
         if day_quality is None:
             out.update({"eligible_days": None, "no_candidate_days": None,
                         "no_option_days": None, "signal_days": None,
+                        "prem_gate_days": None,
                         "idle_days_eligible": None, "idle_rate_eligible_pct": None})
             return out
 
@@ -528,6 +530,7 @@ class PaperLedger:
         out.update({
             "eligible_days": len(elig),
             "no_candidate_days": len(_days("no_candidate")),
+            "prem_gate_days": len(_days("prem_gate")),
             "no_option_days": len(_days("no_option")),
             "signal_days": len(_days("signal")),
             "idle_days_eligible": idle_in_elig,
