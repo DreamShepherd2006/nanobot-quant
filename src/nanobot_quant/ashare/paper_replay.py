@@ -43,6 +43,7 @@ import pandas as pd
 
 from nanobot_quant import credential_registry as creg
 from nanobot_quant.ashare import SIM_CAPITAL_BASELINE
+from nanobot_quant.ashare.exit_rules import DTE_BASES, dte_pair
 from nanobot_quant.ashare.paper_ledger import PaperLedger
 from nanobot_quant.ashare.paper_strategy import (
     ARM_A,
@@ -411,7 +412,12 @@ def run(etf: pd.DataFrame, contracts: dict[str, dict],
                 ok, why = should_close(sp.to_dict(), mark, today, params)
             if not ok:
                 continue
-            r = led.buy_close(code=code, bar_close=mark, ts=ts, reason=why)
+            try:
+                exit_cal, exit_trd = dte_pair(sp.expiry, today)
+            except ValueError:
+                exit_cal = exit_trd = None
+            r = led.buy_close(code=code, bar_close=mark, ts=ts, reason=why,
+                              dte_calendar=exit_cal, dte_trading=exit_trd)
             if r["ok"]:
                 stats["buy_close"] += 1
                 if why.startswith("take_profit"):
@@ -443,6 +449,8 @@ def run(etf: pd.DataFrame, contracts: dict[str, dict],
                                       qty=1, bar_close=float(pick["bid"]), ts=ts,
                                       mult=int(pick.get("mult") or params.mult),
                                       mult_source="contracts_snapshot",
+                                      dte_calendar=pick.get("dte_calendar"),
+                                      dte_trading=pick.get("dte_trading"),
                                       reason=f"buy9 setup={int(row['buy_setup_count'])}")
                     if r["ok"]:
                         stats["sell_open"] += 1
@@ -660,11 +668,14 @@ def run_replay(*, etf_csv: str, opt_dirs, contracts_csv: str,
                initial: float = DEFAULT_INITIAL, arms: str = "both",
                tp: float | None = None, force_dte: int | None = None,
                min_dte: int | None = None, max_dte: int | None = None,
+               dte_basis: str | None = None,
                start: str | None = None, end: str | None = None,
                progress=None) -> dict:
     """高层入口：校验 → 载入 → 裁剪 → 跑臂 → 结构化结果 + markdown。
 
     参数 ``arms``：``a`` / ``b`` / ``both``。规则参数留空 = ``PaperParams`` 默认。
+    ``dte_basis``：``calendar``（默认，自然日，零行为变化）/ ``trading``
+    （工作日近似，B1 研究基准）—— 只影响本次回放，不写回实时账本配置。
     """
     for p in [etf_csv, contracts_csv, *([opt_dirs] if isinstance(opt_dirs, str) else opt_dirs)]:
         if not p or not os.path.exists(str(p)):
@@ -687,6 +698,12 @@ def run_replay(*, etf_csv: str, opt_dirs, contracts_csv: str,
         kwargs["min_dte"] = int(min_dte)
     if max_dte is not None:
         kwargs["max_dte"] = int(max_dte)
+    if dte_basis is not None:
+        basis = str(dte_basis).strip().lower()
+        if basis not in DTE_BASES:
+            raise ValueError(
+                f"dte_basis 只能是 {' / '.join(DTE_BASES)}（收到 {dte_basis!r}）")
+        kwargs["dte_basis"] = basis
     params = PaperParams(**kwargs)
 
     def _prog(stage, done=0, total=0, arm=""):
@@ -765,6 +782,9 @@ def run_replay(*, etf_csv: str, opt_dirs, contracts_csv: str,
         " —— 该段买9 计入「拦：无合适合约」，**不进循环效率分母**",
         f"- 规则参数：止盈 {params.take_profit_pct:.0f}% · DTE 强平 ≤{params.force_close_dte} · "
         f"到期窗口 [{params.min_dte}, {params.max_dte}] · 每浪 {params.max_per_wave}",
+        f"- DTE 口径：**{params.dte_basis}**"
+        + ("（工作日计数、不认法定节假日 ⇒ 近似）" if params.dte_basis == "trading"
+           else "（自然日，与 QMT 脚本同口径）"),
         "",
     ]
     if notes:
@@ -800,6 +820,7 @@ def run_replay(*, etf_csv: str, opt_dirs, contracts_csv: str,
         },
         "data_window": window,
         "arms": results,
+        "dte_basis": params.dte_basis,
         "markdown": markdown,
     }
 
@@ -859,6 +880,13 @@ def resolve_inputs(body: dict, *, root: str | Path | None = None) -> dict:
                 out[k] = float(v) if k == "tp" else int(v)
             except (TypeError, ValueError):
                 raise ValueError(f"{k} 必须是数字（收到 {v!r}）")
+    db = body.get("dte_basis")
+    if db not in (None, ""):
+        db = str(db).strip().lower()
+        if db not in DTE_BASES:
+            raise ValueError(
+                f"dte_basis 只能是 {' / '.join(DTE_BASES)}（收到 {db!r}）")
+        out["dte_basis"] = db
     return out
 
 
@@ -1000,6 +1028,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--force-dte", type=int, default=None)
     ap.add_argument("--min-dte", type=int, default=None)
     ap.add_argument("--max-dte", type=int, default=None)
+    ap.add_argument("--dte-basis", choices=list(DTE_BASES), default=None,
+                    help="DTE 口径：calendar（默认，自然日）/ trading（工作日近似）")
     ap.add_argument("--start", default="", help="YYYY-MM-DD（含）")
     ap.add_argument("--end", default="", help="YYYY-MM-DD（含）")
     ap.add_argument("--out", default="", help="写 markdown 到该路径（默认打印）")
@@ -1012,6 +1042,7 @@ def main(argv: list[str] | None = None) -> int:
             etf_csv=a.etf_csv, opt_dirs=dirs, contracts_csv=a.contracts,
             underlying=a.underlying, initial=a.initial, arms=a.arm,
             tp=a.tp, force_dte=a.force_dte, min_dte=a.min_dte, max_dte=a.max_dte,
+            dte_basis=a.dte_basis,
             start=a.start or None, end=a.end or None,
             progress=_cli_progress)
     except ValueError as e:

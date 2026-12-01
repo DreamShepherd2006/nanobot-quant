@@ -52,6 +52,7 @@ PARAM_GROUPS: list[tuple[str, list[tuple[str, str]]]] = [
     ("选档", [
         ("min_dte", "最短到期（天）"),
         ("max_dte", "最长到期（天）"),
+        ("dte_basis", "DTE 口径（calendar 自然日 / trading 交易日）"),
         ("min_distance_pct", "最小虚值距离（%）"),
         ("band_pct", "选档虚值带（±%）"),
     ]),

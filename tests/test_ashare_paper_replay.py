@@ -332,3 +332,35 @@ def test_replay_endpoints_require_login(tmp_path, monkeypatch):
                  "/config/ashare/paper/replay/result?run_id=rp-20260101-000000-0000"):
         assert c.get(path).status_code == 403
     assert c.post("/config/ashare/paper/replay/start", json={}).status_code == 403
+def test_resolve_inputs_accepts_dte_basis_trading(dataset):
+    """P1.2：回放端点可选 DTE 口径，trading 必须透传到 run_replay 的 kwargs。"""
+    kw = prp.resolve_inputs({
+        "etf_csv": str(dataset["etf_csv"]),
+        "opt_dirs": [str(dataset["opt_dir"])],
+        "contracts_csv": str(dataset["contracts"]),
+        "dte_basis": "Trading",          # 大小写归一
+    }, root=dataset["root"])
+    assert kw["dte_basis"] == "trading"
+
+
+def test_resolve_inputs_dte_basis_default_absent(dataset):
+    """不传 dte_basis 时不得塞默认值 —— 零行为变化（由 PaperParams 默认 calendar）。"""
+    kw = prp.resolve_inputs({
+        "etf_csv": str(dataset["etf_csv"]),
+        "opt_dirs": [str(dataset["opt_dir"])],
+        "contracts_csv": str(dataset["contracts"]),
+    }, root=dataset["root"])
+    assert "dte_basis" not in kw
+
+
+def test_resolve_inputs_rejects_bad_dte_basis(dataset):
+    with pytest.raises(ValueError, match="dte_basis"):
+        prp.resolve_inputs({
+            "etf_csv": str(dataset["etf_csv"]),
+            "opt_dirs": [str(dataset["opt_dir"])],
+            "contracts_csv": str(dataset["contracts"]),
+            "dte_basis": "calendar_days",
+        }, root=dataset["root"])
+
+
+# ── 回放 ───────────────────────────────────────────

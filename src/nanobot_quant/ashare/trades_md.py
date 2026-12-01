@@ -77,6 +77,19 @@ def _dte(expiry: Any) -> str:
     return f"{days} 天" if days >= 0 else "已到期"
 
 
+def _dte_dual(sp: dict) -> str:
+    """持仓行 DTE：优先用开仓时双记的 ``日历 / 交易日``，否则现算自然日。
+
+    P1.2 起的台账在开仓 fill 里同时记 ``dte_calendar`` / ``dte_trading``；旧状态
+    （两者都是 0）现算自然日、不带第二列 —— 不回填、不猜。
+    """
+    cal = int(sp.get("dte_calendar") or 0)
+    trd = int(sp.get("dte_trading") or 0)
+    if cal > 0 and trd >= 0:
+        return f"{cal} / {trd}"
+    return _dte(sp.get("expiry"))
+
+
 # ── 两臂统计（params_md 的摘要段也复用，单一来源）────────────
 def arm_stats(payload: dict, arm: str) -> dict:
     """从 ``paper_runner.state()`` 的 payload 抽一臂的汇总指标。"""
@@ -147,7 +160,7 @@ def _fill_row(f: dict) -> str:
 
 def _position_row(sp: dict) -> str:
     return (f"| {sp.get('code')} | {sp.get('underlying')} | {_n(sp.get('strike'))} | "
-            f"{sp.get('expiry')} | {_dte(sp.get('expiry'))} | {sp.get('qty')} | "
+            f"{sp.get('expiry')} | {_dte_dual(sp)} | {sp.get('qty')} | "
             f"{_n(sp.get('entry_px'), 4)} | {_n(sp.get('mark_px'), 4)} | "
             f"{_n(sp.get('pnl_pct'))}% | {_n(sp.get('unrealized'))} | "
             f"{_n(sp.get('collateral'))} | {_ts_both(sp.get('entry_ts'))[0]} |")
@@ -221,7 +234,7 @@ def build(limit: int = DEFAULT_LIMIT) -> str:
         out.append("### 当前持仓")
         out.append("")
         if shorts:
-            out.append("| 合约 | 标的 | 行权价 | 到期 | 剩余 | 张数 | 开仓价 | 现价 | "
+            out.append("| 合约 | 标的 | 行权价 | 到期 | 剩余（日历/交易） | 张数 | 开仓价 | 现价 | "
                        "浮盈% | 浮盈(元) | 担保占用 | 开仓时间(CST) |")
             out.append("|:---|:---|:---|---|---|---|---|---|---|---|---|---|---|")
             for sp in shorts:

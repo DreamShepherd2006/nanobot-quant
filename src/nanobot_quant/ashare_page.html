@@ -131,6 +131,11 @@
         <option value="a">仅 A（权利金回落 50%）</option>
         <option value="b">仅 B（高9 + 浮盈）</option>
       </select></div>
+      <div class="fld" title="calendar = 自然日，与 QMT 脚本同口径；trading = 工作日计数（不认法定节假日，近似值，B1 研究基准）">DTE 口径<select id="rp-dte-basis">
+        <option value="">跟随参数（当前 日历日）</option>
+        <option value="calendar">日历日（自然日）</option>
+        <option value="trading">交易日（工作日近似）</option>
+      </select></div>
       <button id="rp-go">开始回放</button>
       <button class="ghost" id="rp-ds-refresh">🔄 刷新数据集</button>
       <span id="rp-msg"></span>
@@ -719,6 +724,7 @@ async function startReplay() {
     underlying: sym,
     initial: Number($('rp-initial').value),
     arms: $('rp-arms').value,
+    dte_basis: $('rp-dte-basis').value || '',
     start: $('rp-start').value || '',
     end: $('rp-end').value || '',
   };
@@ -1040,7 +1046,11 @@ function renderCand(j) {
   });
   html += '</tbody></table></div>' + otherExp
     + '<div class="hint" style="margin-top:4px">净收益率（排序依据）= (买价×10000 − 往返费) ÷ 担保额；'
-    + '往返后再扣 1 tick 价差；虚值% 按现货算（与 ≥ 门槛同源）；'
+     + '往返后再扣 1 tick 价差；虚值% 按现货算（与 ≥ 门槛同源）；'
+     + '<b>DTE 口径</b>：' + (P.dte_basis === 'trading'
+         ? '<b class="warn">交易日</b>（工作日计数、不认法定节假日 ⇒ 近似值）'
+         : '日历日（自然日）')
+     + '，到期窗口 [' + P.min_dte + ', ' + P.max_dte + '] 与强平 ≤' + P.force_close_dte + ' 都按它算；'
     + '<b>ATM分位</b> = 该到期档 ATM put IV（行权价最接近现货那张）在同 DTE 桶历史样本中的分位，'
     + '同到期的各档同值 —— 不用单张合约的 IV 比（深虚值因 skew 恒落在高位），'
     + '「—」= 该桶暂无样本（数据缺口，不是 0）；<b>≈</b> = 该桶只有分位数、缺日代表值，'
