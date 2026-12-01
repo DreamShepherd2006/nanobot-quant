@@ -44,7 +44,9 @@ from typing import Any
 
 from nanobot_quant import credential_registry as creg
 from nanobot_quant.ashare import contracts as ac
+from nanobot_quant.ashare import option_chain as oc
 from nanobot_quant.ashare import paper_ledger as pl
+from nanobot_quant.ashare import paper_profiles as pp
 from nanobot_quant.ashare import paper_strategy as ps
 from nanobot_quant.ashare import tape
 from nanobot_quant.ashare import td_panel as tp
@@ -62,7 +64,8 @@ INTERVAL_RANGE = (30, 1800)
 DEFAULT_SYMBOLS = ["510050.SH"]        # 收租基本盘；588000 要等 cd13 引擎（PR 4）
 DEFAULT_INITIAL_CASH = 500_000.0
 BARS = 640                             # 腾讯单次上限
-ENTRY_COUNT = 9                        # 低9
+ENTRY_COUNT = 9                        # 低9（买 setup 首穿）
+CD_ENTRY_COUNT = 13                    # 买 countdown 完成（cd13 通路，588000 用）
 FILLS_KEEP = 200                       # 页面/状态里带最近 N 条成交
 SESSION_END_MIN = 15 * 60 + 1          # 15:01 之后当日收盘价才确定
 
@@ -189,6 +192,21 @@ def _normalize(cfg: dict | None) -> dict:
     merged["fee_basis"] = basis
     merged["fee_open"] = fee_open
     merged["fee_close"] = fee_close
+    # 标的一 profile 绑定：只能引用标的池内的标的 + 已登记的 profile
+    pmap = merged.get("profile_map") or {}
+    if not isinstance(pmap, dict):
+        raise ValueError("profile_map 必须是 {标的: profile 名} 字典")
+    pmap = {str(k).strip().upper(): str(v).strip() for k, v in pmap.items() if str(k).strip()}
+    unknown_sym = [k for k in pmap if k not in cleaned]
+    if unknown_sym:
+        raise ValueError(
+            f"profile_map 含不在标的池的标的 {unknown_sym}（当前标的池：{cleaned}）")
+    for _sym, _name in pmap.items():
+        try:
+            pp.resolve(_name)
+        except ValueError as e:
+            raise ValueError(f"profile_map[{_sym}] 非法：{e}")
+    merged["profile_map"] = pmap
     try:
         params = ps.PaperParams(**merged)
     except TypeError as e:      # noqa: BLE001
@@ -251,6 +269,12 @@ def save_config(**kw) -> dict:
     cur = load_config()
     # params 走深合并：调用方（页面 / API）只传改动项时必须保留其它规则参数，
     # 否则「只改 min_premium_ratio」会把你此前调过的 min_dte 等一并顶回默认值。
+    incoming = kw.pop("profiles_text", None)
+    if incoming is not None:
+        # 标的一 profile 绑定是文本录入的单一入口（页面/API 都走这里），
+        # 未知名 / 格式错 fail-closed，不静默忽略。
+        kw["params"] = {**(kw.get("params") or {}),
+                        "profile_map": pp.parse_map(incoming)}
     incoming = kw.get("params")
     if isinstance(incoming, dict):
         kw["params"] = {**(cur.get("params") or {}), **incoming}
@@ -524,7 +548,11 @@ class PaperRunner(LiveRunnerBase):
                 if df is None or df.empty:
                     out["symbols"][sym] = {"error": "无行情"}
                     continue
-                df = tp.setup_by_session(df)
+                # 默认 profile 走原调用（futu 引擎）；只有 cd13 通路需要 base 引擎的 countdown 列
+                if pp.needs_countdown(pp.profile_of(sym, params)):
+                    df = tp.setup_by_session(df, engine="base")
+                else:
+                    df = tp.setup_by_session(df)
                 frames[sym] = df
                 spots[sym] = float(df["close"].iloc[-1])
                 out["symbols"][sym] = {"spot": round(spots[sym], 4),
@@ -605,7 +633,10 @@ class PaperRunner(LiveRunnerBase):
                 continue
 
             mark = sp.mark_px
-            need, reason = self._exit_decision(arm, sp, mark, today, params, frames)
+            prof = pp.profile_of(sp.underlying, params)
+            rules = pp.rules_for_profile(arm, prof)
+            need, reason = self._exit_decision(arm, sp, mark, today, params,
+                                               frames, rules=rules)
             if not need:
                 continue
             q = qs.get(code) or {}
@@ -629,27 +660,30 @@ class PaperRunner(LiveRunnerBase):
 
         # ③ 入场：低9 首穿 → 同浪门 → 额度门 → 选档（两臂规则相同、状态独立）
         for sym, df in frames.items():
-            sig = self._first_cross(df, last_bar, sym)
+            prof = pp.profile_of(sym, params)
+            eff = pp.apply_to(params, prof)
+            sig = self._first_cross(df, last_bar, sym, prof)
             if sig is None:
                 continue
             spot = spots.get(sym) or 0.0
             if spot <= 0:
                 continue
-            if params.max_per_wave > 0 and wave.get(sym):
+            if eff.max_per_wave > 0 and wave.get(sym):
                 out["actions"].append({"action": "skip", "symbol": sym, "arm": arm,
                                        "reason": "同浪门：本浪已开过仓"})
                 continue
             ok, why = ps.can_open([{"underlying": s.underlying}
-                                   for s in led.shorts.values()], sym, params)
+                                   for s in led.shorts.values()], sym, eff)
             if not ok:
                 out["actions"].append({"action": "skip", "symbol": sym, "arm": arm,
                                        "reason": why})
                 continue
-            chain = chains.get(sym)
+            chain = None if pp.needs_delta(prof) else chains.get(sym)
             if chain is None:
-                chain = self._chain(sym, spot, today, qcache)
+                chain = self._chain(sym, spot, today, qcache,
+                                    need_delta=pp.needs_delta(prof))
                 chains[sym] = chain
-            pick = ps.pick_put(chain, spot, today, params)
+            pick = ps.pick_put(chain, spot, today, eff)
             if not pick:
                 out["actions"].append({"action": "skip", "symbol": sym, "arm": arm,
                                        "reason": f"无合适合约（候选 {len(chain)}）"})
@@ -657,9 +691,10 @@ class PaperRunner(LiveRunnerBase):
             r = led.sell_open(
                 code=str(pick["code"]), underlying=sym, strike=float(pick["strike"]),
                 expiry=str(pick["expiry"]), qty=1, ts=ts,
-                mult=int(pick.get("mult") or params.mult),
+                mult=int(pick.get("mult") or eff.mult),
                 mult_source="chain_snapshot",
-                reason=f"low9: setup={sig['count']} spot={spot:.3f}",
+                reason=(f"{prof.signal}: setup={sig.get('setup')} "
+                        f"cd={sig.get('cd')} spot={spot:.3f}"),
                 px=float(pick.get("bid") or 0.0) or None,
             )
             if r.get("ok"):
@@ -671,8 +706,9 @@ class PaperRunner(LiveRunnerBase):
                 self._append_event({"type": "sell_open", "code": pick["code"],
                                     "symbol": sym, "arm": arm,
                                     "yield_pct": pick.get("net_yield_pct")})
-                self._log(f"[{arm}] SELL OPEN {pick['code']} | setup={sig['count']} "
-                          f"spot={spot:.3f} y={pick.get('net_yield_pct')}%")
+                self._log(f"[{arm}] SELL OPEN {pick['code']} | {prof.signal}="
+                          f"{sig.get('count')} spot={spot:.3f} "
+                          f"y={pick.get('net_yield_pct')}%")
             else:
                 out["actions"].append({"action": "skip", "symbol": sym, "arm": arm,
                                        "reason": r.get("reason")})
@@ -685,7 +721,7 @@ class PaperRunner(LiveRunnerBase):
 
     @staticmethod
     def _exit_decision(arm: str, sp, mark: float, today: date, params,
-                       frames: dict) -> tuple[bool, str]:
+                       frames: dict, rules=None) -> tuple[bool, str]:
         """两臂唯一差别在这里：止盈条件。
 
         DTE 强平两臂都保留（时间维度结构性退出，不是止损）；到期结算由
@@ -700,12 +736,18 @@ class PaperRunner(LiveRunnerBase):
             except Exception:       # noqa: BLE001 — 缺列/脏数据按 0（DTE 强平不受影响）
                 sell_cnt = 0
             return ps.should_close_high9(target, mark, today, params,
-                                         sell_setup=sell_cnt)
-        return ps.should_close(target, mark, today, params)
+                                         sell_setup=sell_cnt, rules=rules)
+        return ps.should_close(target, mark, today, params, rules=rules)
 
     # ── 内部 ──
-    def _first_cross(self, df, last_bar: dict, sym: str) -> dict | None:
-        """低9 首穿（每根 bar 只判一次；``last_bar`` 用于跨轮去重）。"""
+    def _first_cross(self, df, last_bar: dict, sym: str,
+                     profile=None) -> dict | None:
+        """入场信号首穿（每根 bar 只判一次，``last_bar`` 跨轮去重）。
+
+        profile 决定判哪条通路：``buy9``（买 setup 首穿 9）/ ``cd13``
+        （买 countdown 完成 13）/ ``buy9_or_cd13``（任一）。缺 countdown 列的帧
+        在 cd13 回路上零命中，不报错（引擎选择已按 profile 固定在 do_round）。
+        """
         try:
             row = df.iloc[-1]
             bar_key = str(row.get("dt"))
@@ -714,32 +756,66 @@ class PaperRunner(LiveRunnerBase):
         if not bar_key or last_bar.get(sym) == bar_key:
             return None
         last_bar[sym] = bar_key
-        cnt = int(row.get("buy_setup_count") or 0)
-        prev = int(df["buy_setup_count"].iloc[-2]) if len(df) >= 2 else 0
-        if cnt >= ENTRY_COUNT and prev < ENTRY_COUNT:
-            return {"count": cnt, "bar": bar_key, "close": float(row.get("close") or 0.0)}
-        return None
+
+        def _cnt(col: str) -> tuple[int, int]:
+            try:
+                cur = int(row.get(col) or 0)
+                prev = int(df[col].iloc[-2]) if len(df) >= 2 else 0
+                return cur, prev
+            except Exception:   # noqa: BLE001
+                return 0, 0
+
+        buy9_cnt, buy9_prev = _cnt("buy_setup_count")
+        cd_cnt, cd_prev = _cnt("buy_countdown_count")
+        buy9 = buy9_cnt >= ENTRY_COUNT and buy9_prev < ENTRY_COUNT
+        cd13 = cd_cnt >= CD_ENTRY_COUNT and cd_prev < CD_ENTRY_COUNT
+        signal = getattr(profile, "signal", "buy9") if profile is not None else "buy9"
+        hit = ((signal in ("buy9", "buy9_or_cd13") and buy9)
+               or (signal in ("cd13", "buy9_or_cd13") and cd13))
+        if not hit:
+            return None
+        cnt = cd_cnt if (signal == "cd13" or (cd13 and not buy9)) else buy9_cnt
+        return {"count": cnt, "setup": buy9_cnt, "cd": cd_cnt,
+                "bar": bar_key, "close": float(row.get("close") or 0.0)}
 
     def _chain(self, sym: str, spot: float, today: date,
-               qcache: dict[str, dict] | None = None) -> list[dict]:
-        """构造选档用的链（只取该标的的 put，按盘口 bid 填充）。"""
+               qcache: dict[str, dict] | None = None,
+               need_delta: bool = False) -> list[dict]:
+        """构造选档用的链（按盘口 bid 填充）。
+
+        ``need_delta``：|Δ| 选档要多拉**同一标的的 call**，用 put-call parity
+        反解隐含远期 F 再算 IV/delta（行内 IV 失真，不能用）。
+        """
         try:
             items = ac.contracts(creg._get_storage_dir()).get("items") or []
         except Exception as e:      # noqa: BLE001
             self._log(f"合约清单获取失败: {type(e).__name__}: {e}")
             return []
-        cands = [i for i in items if i.get("undl") == sym and i.get("right") == "P"]
+        rights = ("P", "C") if need_delta else ("P",)
+        cands = [i for i in items
+                 if i.get("undl") == sym and i.get("right") in rights]
         qs = _cached_quotes(qcache if qcache is not None else {},
                             [i["code"] for i in cands])
         chain: list[dict] = []
         for i in cands:
             q = qs.get(i["code"]) or {}
             bid = float(q.get("bid") or 0.0)
+            ask = float(q.get("ask") or 0.0)
+            mid = (bid + ask) / 2.0 if (bid > 0 and ask > 0) else bid
             chain.append({"code": i["code"], "underlying": sym,
                           "strike": float(i["strike"]), "expiry": str(i["expire"]),
-                          "bid": bid,
+                          "right": str(i.get("right") or "P"),
+                          "bid": bid, "mid": mid,
                           "mult": int(i.get("mult") or 0) or None})
-        return chain
+        if need_delta and chain:
+            st = oc.attach_deltas(chain, today)
+            ok = int(st.get("ok") or 0)
+            bad = {k: int(st.get(k) or 0) for k in ("no_f", "no_iv", "extreme_iv", "no_quote")}
+            if ok == 0:
+                self._log(f"{sym} |Δ| 链 delta 全失败 {bad}（无法按 |Δ| 选档）")
+            else:
+                self._log(f"{sym} |Δ| 链 delta ok={ok} 失败 {bad}")
+        return [r for r in chain if r["right"] == "P"]
 
 
 # ── 模块级单例 ────────────────────────────────────────────
@@ -787,9 +863,16 @@ def state(limit_fills: int = FILLS_KEEP) -> dict:
         }
 
     a = arms[ps.ARM_A]
+    try:
+        params = ps.PaperParams(**{k: v for k, v in (cfg.get("params") or {}).items()
+                                   if k in PARAM_FIELDS})
+        profiles = [pp.snapshot(sym, params) for sym in (cfg.get("symbols") or [])]
+    except Exception as e:      # noqa: BLE001 — 配置坏了不拖垮页面
+        profiles = [{"error": f"{type(e).__name__}: {e}"}]
     return {
         "label": "模拟账本（不接券商）",
         "config": cfg,
+        "profiles": profiles,
         "runner": runner_state(),
         "ledger": a["ledger"],
         "consistency": a["consistency"],

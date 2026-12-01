@@ -40,9 +40,10 @@ def _short(entry_px=0.10, expiry="20261223") -> dict:
 # ── 1. 注册表完整性 ───────────────────────────────────────
 
 
-def test_registry_has_exactly_six_rules():
+def test_registry_has_exactly_seven_rules():
+    # high9_raw 自 2026-12-01 起注册（P2 用）；arm D 仍未注册，等预注册后再上
     assert set(er.EXIT_RULES) == {
-        "tp_pct", "dte_force", "hold_n", "high9_profit",
+        "tp_pct", "dte_force", "hold_n", "high9_profit", "high9_raw",
         "state_exit", "spread_exit",
     }
 
@@ -52,6 +53,7 @@ def test_registry_availability_matches_batches():
     assert er.EXIT_RULES["dte_force"]["available"] is True
     assert er.EXIT_RULES["hold_n"]["available"] is True
     assert er.EXIT_RULES["high9_profit"]["available"] is True
+    assert er.EXIT_RULES["high9_raw"]["available"] is True
     # B2 / B3 未开工：注册但不可用，请求即报错（不是死规则）
     assert er.EXIT_RULES["state_exit"]["available"] is False
     assert er.EXIT_RULES["state_exit"]["batch"] == "B2"

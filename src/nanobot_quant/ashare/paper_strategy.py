@@ -24,10 +24,11 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
-from typing import Optional
+from typing import Optional, Sequence
 
+from .paper_profiles import PICK_MODES
 from .exit_rules import (
     DTE_BASES,
     ExitContext,
@@ -86,6 +87,14 @@ class PaperParams:
     fee_close: float = FEE_CLOSE_MEASURED
     fee_basis: str = FEE_BASIS_MEASURED
     mult: int = DEFAULT_MULT
+    # 选档口径（P1.6）：distance = 虚值 ≥min_distance_pct（默认、零行为变化）；
+    # delta = 链行 |Δ| 落在 delta_target ± delta_band 内（需要链行带 delta，
+    # 历史段由 option_chain.attach_deltas 现算、实时段由快照带出）。
+    pick_mode: str = "distance"
+    delta_target: float = 0.25
+    delta_band: float = 0.04
+    # 标的 → profile 名（P1.6 标的层分层）；空 = 全部走默认 profile。
+    profile_map: dict = field(default_factory=dict)
 
     @property
     def fee_round_trip(self) -> float:
@@ -129,6 +138,24 @@ class PaperParams:
         if str(self.dte_basis) not in DTE_BASES:
             raise ValueError(
                 f"未知 dte_basis={self.dte_basis!r}，可选：" + " / ".join(DTE_BASES))
+        if str(self.pick_mode) not in PICK_MODES:
+            raise ValueError(
+                f"未知 pick_mode={self.pick_mode!r}，可选：" + " / ".join(PICK_MODES))
+        if str(self.pick_mode) == "delta":
+            if not (0 < float(self.delta_target) < 1):
+                raise ValueError(
+                    f"delta_target={self.delta_target} 须在 (0,1)（|Δ| 口径）")
+            if not (0 <= float(self.delta_band) < 1):
+                raise ValueError(f"delta_band={self.delta_band} 须在 [0,1)")
+        if not isinstance(getattr(self, "profile_map", None), dict):
+            raise ValueError(
+                "profile_map 必须是 {标的: profile 名} 字典（收到 "
+                f"{type(self.profile_map).__name__}）")
+        # 早校验：未登记的 profile 名在参数构造时 fail-closed，而不是跑完一轮
+        # 回放才发现（静默按旧口径跑是本项目最忌讳的失败模式）。
+        from .paper_profiles import resolve as _resolve_profile
+        for _sym, _name in (self.profile_map or {}).items():
+            _resolve_profile(_name)
         try:
             ratio = float(self.min_premium_ratio)
         except (TypeError, ValueError):
@@ -183,6 +210,9 @@ def rank_puts(chain: list[dict], spot: float, today: date,
         return []
     gate = float(p.min_premium_ratio or 0.0)
     rt_cost = float(p.round_trip_cost)
+    delta_mode = str(p.pick_mode) == "delta"
+    d_target = float(p.delta_target)
+    d_band = float(p.delta_band)
     floor_strike = float(spot) * (1.0 - p.min_distance_pct / 100.0)
     band_abs = float(spot) * p.band_pct / 100.0
     out: list[tuple[float, int, dict]] = []
@@ -204,10 +234,27 @@ def rank_puts(chain: list[dict], spot: float, today: date,
         dte = dte_trd if basis == "trading" else dte_cal
         if dte < p.min_dte or dte > p.max_dte:
             continue
-        if strike > floor_strike:          # 距离不够（太靠近平价）→ 跳过
-            continue
-        if abs(strike - float(spot)) > band_abs:
-            continue
+        if delta_mode:
+            # |Δ| 选档：选档维度换成 delta，**虚值距离与扫描带不再参与**
+            # （两套约束相交会把候选筛空，且无法归因是哪一道筛的）。
+            dv = c.get("delta")
+            if dv is None:
+                if stats is not None:      # 缺 delta 必须计数，不静默当「没货」
+                    stats["no_delta"] = int(stats.get("no_delta") or 0) + 1
+                continue
+            try:
+                dabs = abs(float(dv))
+            except (TypeError, ValueError):
+                if stats is not None:
+                    stats["no_delta"] = int(stats.get("no_delta") or 0) + 1
+                continue
+            if abs(dabs - d_target) > d_band + 1e-9:
+                continue
+        else:
+            if strike > floor_strike:          # 距离不够（太靠近平价）→ 跳过
+                continue
+            if abs(strike - float(spot)) > band_abs:
+                continue
         try:
             c_mult = int(c.get("mult") or p.mult)   # 逐合约乘数（510500 = 10,180）
         except (TypeError, ValueError):
@@ -244,15 +291,22 @@ def pick_put(chain: list[dict], spot: float, today: date,
 
 
 def should_close(short: dict, mark_px: float, today: date,
-                 params: PaperParams | None = None) -> tuple[bool, str]:
-    """是否需要买回平仓（臂 A 规则：止盈 → DTE 强平）。**判定实现在 exit_rules**。
+                 params: PaperParams | None = None, *,
+                 rules: Sequence[str] | None = None,
+                 held_trading_days: int | None = None) -> tuple[bool, str]:
+    """是否需要买回平仓（默认臂 A：止盈 → DTE 强平）。判定实现在 exit_rules。
+
+    ``rules`` 给了就按它判（profile 用：接货持有要拿掉 DTE 强平），
+    否则走臂 A 的规则表。
 
     到期由 ledger 的 ``settle_expiry`` 接管，这里不返回（到期日当天由调用
     方先判结算）。
     """
     p = params or PaperParams()
-    ctx = ExitContext.from_short(short, mark_px, today, p)
-    return apply_exit_rules(rules_for_arm(ARM_A), ctx)
+    ctx = ExitContext.from_short(short, mark_px, today, p,
+                                 held_trading_days=held_trading_days)
+    names = list(rules) if rules is not None else rules_for_arm(ARM_A)
+    return apply_exit_rules(names, ctx)
 
 
 # ── 出场臂（PR 3/5：D 方案 A/B 对照） ──────────────────────
@@ -262,16 +316,24 @@ def should_close(short: dict, mark_px: float, today: date,
 
 ARM_A = "A"
 ARM_B = "B"
+ARM_C = "C"
 ARM_LABELS: dict[str, str] = {
     ARM_A: "止盈 50% / DTE 强平",
     ARM_B: "高9 + 浮盈 / DTE 强平（D 方案）",
+    ARM_C: "固定持有 5 个交易日 / DTE 强平（Cycle Exit 对照臂）",
 }
+# 固定持有天数 = **人工预注册固定值**（用户 2026-12-01 裁决、沿用「一周左右
+# 持有窗口」与 FORCE_CLOSE_DTE_N=5 同源），不是从回放结果里扫出来的最优值；
+# 看到结果后要改必须显式预注册并递增 rule_version、重跑，不得就地调。
+HOLD_N_DEFAULT = 5
 
 
 def should_close_high9(short: dict, mark_px: float, today: date,
                        params: PaperParams | None = None, *,
                        sell_setup: int = 0,
-                       entry_count: int = 9) -> tuple[bool, str]:
+                       entry_count: int = 9,
+                       rules: Sequence[str] | None = None,
+                       held_trading_days: int | None = None) -> tuple[bool, str]:
     """D 方案出场（臂 B）：TD 高9 **且该仓有毛浮盈**才买回；浮亏不主动平。
 
     与 :func:`should_close` 的唯一差别是止盈条件：不看权利金回落到多少，
@@ -285,8 +347,10 @@ def should_close_high9(short: dict, mark_px: float, today: date,
     p = params or PaperParams()
     ctx = ExitContext.from_short(short, mark_px, today, p,
                                  sell_setup=int(sell_setup or 0),
-                                 entry_count=int(entry_count))
-    return apply_exit_rules(rules_for_arm(ARM_B), ctx)
+                                 entry_count=int(entry_count),
+                                 held_trading_days=held_trading_days)
+    names = list(rules) if rules is not None else rules_for_arm(ARM_B)
+    return apply_exit_rules(names, ctx)
 
 
 def is_expired(short: dict, today: date) -> bool:

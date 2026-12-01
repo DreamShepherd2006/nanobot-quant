@@ -487,6 +487,7 @@ def register_ashare_routes(app, gatekeeper) -> None:
                 symbols=body.get("symbols"),
                 initial_cash=body.get("initial_cash"),
                 second_arm=body.get("second_arm"),
+                profiles_text=body.get("profiles_text"),
                 params=body.get("params") if isinstance(body.get("params"), dict) else None,
             )
         except ValueError as e:

@@ -53,14 +53,20 @@ PARAM_GROUPS: list[tuple[str, list[tuple[str, str]]]] = [
         ("min_dte", "最短到期（天）"),
         ("max_dte", "最长到期（天）"),
         ("dte_basis", "DTE 口径（calendar 自然日 / trading 交易日）"),
+        ("pick_mode", "选档口径（distance 虚值距离 / delta |Δ| 带宽）"),
         ("min_distance_pct", "最小虚值距离（%）"),
         ("band_pct", "选档虚值带（±%）"),
+        ("delta_target", "|Δ| 目标（pick_mode=delta）"),
+        ("delta_band", "|Δ| 带宽（pick_mode=delta）"),
         ("min_premium_ratio", "G2 最小权利金倍数（净权利金÷往返成本，0=关）"),
     ]),
     ("张数", [
         ("max_per_underlying", "单标的最大张数"),
         ("max_total", "总张数上限"),
         ("max_per_wave", "每浪每标的上限（0=关）"),
+    ]),
+    ("标的 profile", [
+        ("profile_map", "标的 → profile 名（空 = 全部走默认）"),
     ]),
     ("出场", [
         ("take_profit_pct", "止盈（权利金回落 %）"),
@@ -85,6 +91,8 @@ NOTES = [
     "出场主路径 = **DTE 强平**（宁可少赚不接货）；到期接货仅为兜底，与「不设止损」铁律一致（浮亏不主动平）。",
     "IV 口径：**中价 + put-call parity 隐含远期 F** 自算，不用新浪行内 IV、也不用现货 spot；HV 用日线收盘（禁用 1m RV）。",
     "定位：模拟账本（不接券商），不与实盘持仓对齐，也不作实盘验收证据。",
+    "标的层差异用**离散 profile** 表达（选档口径 / DTE / 信号 / 出场族，见 `paper_profiles`）；"
+    "共享层（资金池 / 总额度 / 费率 / 逐合约乘数 / 100% 全损担保）绝不能按标的拆。",
 ]
 
 
