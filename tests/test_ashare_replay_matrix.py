@@ -223,6 +223,19 @@ def test_resolve_inputs_matrix_mode(dataset):
     assert out["arms"] == "abc"
 
 
+def test_resolve_inputs_single_underlying_stays_single_mode(dataset):
+    """只勾一个标的时不得变成矩阵：仍走旧单标路径（页面行为零变化）。"""
+    body = {"underlyings": [{"symbol": "510050.SH", "etf_csv": str(dataset["etf_a"]),
+                             "profile": "b1a"}],
+            "opt_dirs": [str(dataset["opt_dir"])],
+            "contracts_csv": str(dataset["contracts"]),
+            "arms": "abc"}
+    out = prp.resolve_inputs(body, root=dataset["root"])
+    assert "cells" not in out
+    assert out["underlying"] == "510050.SH"
+    assert out["profile"] == "b1a"
+
+
 def test_resolve_inputs_single_mode_unchanged(dataset):
     body = {"etf_csv": str(dataset["etf_a"]), "underlying": "510050.SH",
             "opt_dirs": [str(dataset["opt_dir"])],

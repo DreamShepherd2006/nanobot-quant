@@ -1352,6 +1352,14 @@ def resolve_inputs(body: dict, *, root: str | Path | None = None) -> dict:
                 rec["profile"] = str(item.get("profile"))
             cells.append(rec)
             syms.append(sym)
+        if len(cells) == 1:
+            # 只选了一个标的 = 旧单标的回放（行为与页面上线前一致；矩阵只用于 ≥2 格）
+            only = cells[0]
+            out = {"etf_csv": only["etf_csv"], "underlying": only["underlying"]}
+            out.update(shared)
+            if only.get("profile"):
+                out["profile"] = only["profile"]
+            return out
         shared["cells"] = cells
         return shared
 
