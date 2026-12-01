@@ -199,8 +199,9 @@ def test_run_replay_rejects_reversed_window(dataset):
 
 
 def test_run_replay_rejects_bad_arms(dataset):
-    with pytest.raises(ValueError, match="arms"):
-        _run(dataset, arms="c")
+    # 臂 C（固定持有）自 2026-12-01 起已注册；未知名（如 d，将来可能加）必须 fail-closed
+    with pytest.raises(ValueError, match="臂"):
+        _run(dataset, arms="d")
 
 
 def test_run_replay_warns_when_options_start_later(dataset):

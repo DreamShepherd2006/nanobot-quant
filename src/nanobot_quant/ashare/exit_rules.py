@@ -193,6 +193,18 @@ def rule_high9_profit(ctx: ExitContext) -> tuple[bool, str]:
     return False, ""
 
 
+def rule_high9_raw(ctx: ExitContext) -> tuple[bool, str]:
+    """高9 即买回、**不带浮盈门**（P2 用来拆「D 方案的收益是否来自浮盈门」）。
+
+    与 :func:`rule_high9_profit` 成对：同一事件口径（计数 ≥ ``entry_count``、
+    不要求首穿），唯一差别是不过浮盈条件。**尚未注册为独立臂** —— D 臂要
+    等 P2 预注册（先看带/不带门的配对差值）才上线，避免多一个可跑却没预注册的口径。
+    """
+    if int(ctx.sell_setup or 0) >= int(ctx.entry_count):
+        return True, f"high9_raw: 高9（无浮盈门, setup_sell={int(ctx.sell_setup or 0)}）"
+    return False, ""
+
+
 def rule_hold_n(ctx: ExitContext) -> tuple[bool, str]:
     """持有满 N 个交易日买回（固定持有期基线）。
 
@@ -250,6 +262,10 @@ EXIT_RULES: dict[str, dict[str, Any]] = {
         "fn": rule_high9_profit, "label": "高9 + 浮盈",
         "available": True, "batch": "B1",
     },
+    "high9_raw": {
+        "fn": rule_high9_raw, "label": "高9（无浮盈门）",
+        "available": True, "batch": "P2",
+    },
     "state_exit": {
         "fn": rule_state_exit, "label": "市场状态退出",
         "available": False, "batch": "B2",
@@ -260,10 +276,13 @@ EXIT_RULES: dict[str, dict[str, Any]] = {
     },
 }
 
-# 两臂 = 注册表里两条规则列表（顺序即优先级）。新增臂只加一行，不改判定代码。
+# 出场臂 = 注册表里一条规则列表（顺序即优先级）。新增臂只加一行，不改判定代码。
+# A = 止盈；B = 高9 + 浮盈；C = 固定持有 N 个交易日（Cycle Exit 对照臂，
+# 2026-12-01 用户裁决：3 标的 × A/B/C 逐格输出）。
 ARM_RULES: dict[str, list[str]] = {
     "A": ["tp_pct", "dte_force"],
     "B": ["high9_profit", "dte_force"],
+    "C": ["hold_n", "dte_force"],
 }
 
 

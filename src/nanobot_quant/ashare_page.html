@@ -95,11 +95,13 @@
     <div class="fld">心跳（秒）<input type="number" id="pp-interval" min="30" max="1800" step="10"></div>
     <div class="fld">初始资金（元）<input type="number" id="pp-cash" min="1000" step="10000"></div>
     <div class="fld" title="G2 最小权利金门：净权利金 ÷ 往返成本（往返费 + 2 tick）≥ N 才开仓；0 = 关。只影响新开仓，不动存量持仓；报表里的「拦：权利金门槛」会显示它拦了多少次。">最小权利金倍数（0=关）<input type="number" id="pp-prem" min="0" max="20" step="0.5"></div>
+    <div class="fld" title="标的=profile 名，多个用逗号分隔，如 510050.SH=rent_low_vol, 588000.SH=high_vol_cd13；留空 = 全部走默认 profile。标的名必须在标的池内，否则保存时会报错。">标的 profile 绑定<input type="text" id="pp-profiles" size="34" placeholder="510050.SH=rent_low_vol"></div>
     <button id="pp-save">保存并应用</button>
     <button class="ghost" id="pp-round">立即跑一轮</button>
     <button class="ghost" id="pp-reset">重置账本</button>
     <span id="pp-msg"></span>
   </div>
+  <div id="pp-profiles-view" class="hint" style="margin-top:6px">标的 profile 生效值：—</div>
   <div id="pp-pos" class="hint">暂无持仓</div>
   <div id="pp-fills"></div>
   <details id="pp-armb-wrap" style="margin-top:8px">
@@ -129,8 +131,10 @@
       <div class="fld">初始资金（元）<input type="number" id="rp-initial" min="1000" step="10000" value="500000"></div>
       <div class="fld">臂<select id="rp-arms">
         <option value="both">两臂对照（A + B）</option>
+        <option value="abc">三臂对照（A + B + C）</option>
         <option value="a">仅 A（权利金回落 50%）</option>
         <option value="b">仅 B（高9 + 浮盈）</option>
+        <option value="c">仅 C（固定持有 5 个交易日）</option>
       </select></div>
       <div class="fld" title="calendar = 自然日，与 QMT 脚本同口径；trading = 工作日计数（不认法定节假日，近似值，B1 研究基准）">DTE 口径<select id="rp-dte-basis">
         <option value="">跟随参数（当前 日历日）</option>
@@ -138,6 +142,7 @@
         <option value="trading">交易日（工作日近似）</option>
       </select></div>
       <div class="fld" title="G2 最小权利金门：净权利金 ÷ 往返成本（往返手续费 + 2 tick）≥ N 才允许开仓；0 = 关（默认）。功能已就位，N 取多少留给参数优化阶段裁决。">最小权利金倍数（0=关）<input type="number" id="rp-prem" min="0" max="20" step="0.5" value="0"></div>
+      <div class="fld" title="标的 profile = 标的层规则整包（选档口径 / DTE / 信号 / 出场族）。默认 = P1.6 之前的口径（买9 + 虚值≥5%）；切换会换一套状态机，不只换一个数字。">标的 profile<select id="rp-profile"></select></div>
       <button id="rp-go">开始回放</button>
       <button class="ghost" id="rp-ds-refresh">🔄 刷新数据集</button>
       <span id="rp-msg"></span>
@@ -572,6 +577,7 @@ function renderPaper(j) {
   renderPaperPositions(j);
   renderPaperFills(j);
   renderArmB(j);
+  renderProfiles(j);
   if (!ppLoaded) {
     const cfg = j.config || {};
     $('pp-enabled').checked = !!cfg.enabled;
@@ -579,8 +585,29 @@ function renderPaper(j) {
     $('pp-interval').value = cfg.interval_s;
     $('pp-cash').value = cfg.initial_cash;
     $('pp-prem').value = ((cfg.params || {}).min_premium_ratio ?? 0);
+    const pm = (cfg.params || {}).profile_map || {};
+    $('pp-profiles').value = Object.keys(pm).map(k => k + '=' + pm[k]).join(', ');
     ppLoaded = true;
   }
+}
+
+function renderProfiles(j) {
+  const n = $('pp-profiles-view');
+  if (!n) return;
+  const rows = j.profiles || [];
+  if (!rows.length) { n.textContent = '标的 profile 生效值：—'; return; }
+  if (rows[0] && rows[0].error) {
+    n.innerHTML = '<span class="bad">profile 快照失败：' + rows[0].error + '</span>';
+    return;
+  }
+  n.innerHTML = '标的 profile 生效值：' + rows.map(p => {
+    const pick = p.pick_mode === 'delta'
+      ? ('|Δ|' + Number(p.delta_target).toFixed(2) + '±' + Number(p.delta_band).toFixed(2))
+      : ('虚值≥' + Number(p.min_distance_pct).toFixed(1) + '%');
+    const exit = (p.accept_assignment ? '到期接货（无 DTE 强平）' : '规则 ' + (p.rules || []).join('+'));
+    return '<code>' + p.symbol + '</code> → ' + p.profile + '（' + p.signal + ' · '
+      + pick + ' · DTE[' + p.min_dte + ',' + p.max_dte + '] · ' + exit + '）';
+  }).join('　');
 }
 
 async function pollPaper() {
@@ -597,6 +624,7 @@ $('pp-save').onclick = async () => {
       interval_s: Number($('pp-interval').value),
       initial_cash: Number($('pp-cash').value),
       params: { min_premium_ratio: Number($('pp-prem').value || 0) },
+      profiles_text: $('pp-profiles').value,
     });
     $('pp-msg').innerHTML = '<span class="ok">已保存并应用</span>';
     ppLoaded = false;
@@ -677,6 +705,18 @@ async function loadReplayDs(force) {
       o.textContent = c.name + '（' + c.rows + ' 行 · ' + (c.months || []).join('/') + '）';
       cs.appendChild(o);
     });
+    const pf = $('rp-profile');
+    if (pf) {
+      const prevPf = pf.value;
+      pf.innerHTML = '';
+      (j.profiles || []).forEach(p => {
+        const o = document.createElement('option');
+        o.value = p.name === 'default' ? '' : p.name;
+        o.textContent = p.label;
+        pf.appendChild(o);
+      });
+      if (prevPf && Array.from(pf.options).some(o => o.value === prevPf)) pf.value = prevPf;
+    }
     rpFillSymbols();
     if ((j.notes || []).length) rpMsg('<span class="warn">' + j.notes.join('；') + '</span>');
   } catch (e) {
@@ -730,6 +770,7 @@ async function startReplay() {
     arms: $('rp-arms').value,
     dte_basis: $('rp-dte-basis').value || '',
     min_premium_ratio: $('rp-prem').value === '' ? '' : Number($('rp-prem').value),
+    profile: $('rp-profile') ? $('rp-profile').value : '',
     start: $('rp-start').value || '',
     end: $('rp-end').value || '',
   };

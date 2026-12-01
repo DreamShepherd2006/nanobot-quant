@@ -160,6 +160,88 @@ def delta_of(f: float, strike: float, t: float, iv: Optional[float],
     return bs_pricing.bs_delta(f, strike, t, iv, r=R_FREE, right=right)
 
 
+# 反解 IV 的合理上限：超过即判「病态反解」（深实值/报价噪声），不当 delta 用。
+# 与 ``options_history.max_iv`` 同一口径（曾因缺上限把 ETH 深实值 IV 推到 202%）。
+MAX_IV = 1.5
+
+
+def attach_deltas(rows: list[dict], today: date,
+                  max_iv: float = MAX_IV) -> dict:
+    """就地给一份**同一标的**的链行补 ``f`` / ``iv`` / ``delta``。
+
+    ``rows`` 需含：``strike`` / ``right``（C/P）/ ``expiry``（YYYYMMDD）/
+    ``mid``（缺失时回退 ``bid``）。历史段 ``mid`` = 1m close 代理（无历史盘口，
+    必须如实标注），前向段 = 真实盘口中间价 —— 调用方负责记 ``quote`` 口径。
+
+    链路固定为「parity 隐含远期 F → 以 F 反解 IV → BS 代入 IV 算 delta」：
+    行内 IV（新浪字段）失真、且**绝不能**用 ETF 现货价代替 F（基差会混进 IV）。
+
+    返回统计（失败不静默，调用方必须把它写进报告）：
+    ``{total, ok, no_quote, no_f, no_iv, extreme_iv}``。
+    """
+    stats = {"total": len(rows), "ok": 0, "no_quote": 0, "no_f": 0,
+             "no_iv": 0, "extreme_iv": 0}
+    by_exp: dict[str, list[dict]] = defaultdict(list)
+    for r in rows:
+        exp = str(r.get("expiry") or "")
+        if len(exp) != 8:
+            stats["no_f"] += 1
+            continue
+        by_exp[exp].append(r)
+    t_cache: dict[str, float] = {}
+    for exp, group in by_exp.items():
+        try:
+            days = (datetime.strptime(exp, "%Y%m%d").date() - today).days
+        except ValueError:
+            stats["no_f"] += len(group)
+            continue
+        t = days / 365.0                      # 用除法而非 years_of()（后者按整天截断）
+        if t <= 0:
+            stats["no_f"] += len(group)
+            continue
+        t_cache[exp] = t
+        pairs = []
+        for r in group:
+            mid = r.get("mid")
+            if mid is None:
+                mid = r.get("bid")
+            pairs.append({"strike": r.get("strike"),
+                          "right": r.get("right"),
+                          "mid": mid})
+        fw = implied_forward(pairs)
+        f = fw.get("f")
+        if not f or f <= 0:
+            stats["no_f"] += len(group)
+            continue
+        for r in group:
+            mid = r.get("mid")
+            if mid is None:
+                mid = r.get("bid")
+            r["f"] = f
+            if not mid or float(mid) <= 0:
+                stats["no_quote"] += 1
+                continue
+            iv = iv_of(float(mid), f, float(r.get("strike") or 0), t,
+                       str(r.get("right") or ""))
+            if iv is None:
+                stats["no_iv"] += 1
+                continue
+            if iv > max_iv:                   # 病态反解：不当 delta 用
+                r["iv"] = iv
+                stats["extreme_iv"] += 1
+                continue
+            d = delta_of(f, float(r.get("strike") or 0), t, iv,
+                         str(r.get("right") or ""))
+            if d is None:
+                stats["no_iv"] += 1
+                continue
+            r["iv"] = iv
+            r["delta"] = d
+            stats["ok"] += 1
+    stats["t"] = {k: round(v, 6) for k, v in t_cache.items()}
+    return stats
+
+
 # ── 快照 ────────────────────────────────────────────────────
 
 def _pick_expiries(items: list[dict], today: str, n: int) -> list[str]:
@@ -322,9 +404,9 @@ def clear_cache() -> None:
 
 
 __all__ = [
-    "MULT", "R_FREE", "DEFAULT_EXPIRIES", "DEFAULT_BAND_PCT", "CACHE_TTL_S",
+    "MULT", "R_FREE", "MAX_IV", "DEFAULT_EXPIRIES", "DEFAULT_BAND_PCT", "CACHE_TTL_S",
     "median", "mid_of", "full_mid_of", "years_of", "implied_forward",
-    "iv_of", "delta_of", "chain_snapshot", "clear_cache",
+    "iv_of", "delta_of", "attach_deltas", "chain_snapshot", "clear_cache",
 ]
 
 

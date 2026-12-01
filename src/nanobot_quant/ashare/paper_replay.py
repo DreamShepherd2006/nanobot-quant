@@ -35,7 +35,7 @@ import threading
 import time
 import uuid
 from collections import defaultdict
-from dataclasses import fields as dc_fields
+from dataclasses import fields as dc_fields, replace
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
@@ -43,12 +43,16 @@ import pandas as pd
 
 from nanobot_quant import credential_registry as creg
 from nanobot_quant.ashare import SIM_CAPITAL_BASELINE
-from nanobot_quant.ashare.exit_rules import DTE_BASES, dte_pair
+from nanobot_quant.ashare import option_chain as oc
+from nanobot_quant.ashare import paper_profiles as pp
+from nanobot_quant.ashare.exit_rules import DTE_BASES, dte_pair, trading_days_held
 from nanobot_quant.ashare.paper_ledger import PaperLedger
 from nanobot_quant.ashare.paper_strategy import (
     ARM_A,
     ARM_B,
+    ARM_C,
     ARM_LABELS,
+    HOLD_N_DEFAULT,
     PaperParams,
     can_open,
     pick_put,
@@ -64,7 +68,7 @@ PROGRESS_EVERY_BARS = 2000          # 进度回调节流（按 bar 数）
 DATASET_CACHE_S = 60.0              # 数据集扫描缓存（页面会反复刷新）
 DEFAULT_UNDERLYING = "510050.SH"
 DEFAULT_INITIAL = SIM_CAPITAL_BASELINE   # §33.87.14：研究层统一资金基准
-ARMS_ALL = ("a", "b", "both")
+ARMS_ALL = ("a", "b", "c", "both", "abc")
 
 DATA_ROOT_CANDIDATES = (
     "/data/legion/ashare_data",
@@ -244,6 +248,8 @@ def list_datasets(root: str | Path | None = None, *, force: bool = False) -> dic
 
     data = {"root": str(base), "etf_runs": etf_runs, "opt_runs": opt_runs,
             "contracts": contracts, "notes": notes,
+            "profiles": [{"name": p.name, "label": p.label}
+                         for p in [pp.DEFAULT_PROFILE, *pp.PROFILES.values()]],
             "defaults": {"underlying": DEFAULT_UNDERLYING,
                          "initial": DEFAULT_INITIAL, "arms": "both"}}
     _DS_CACHE.update({"ts": now, "root": key, "data": data})
@@ -321,6 +327,34 @@ def load_option_closes(opt_dirs, underlying: str,
 # ── 回放 ──────────────────────────────────────────────────
 
 
+ARM_ALIASES = {"both": [ARM_A, ARM_B], "ab": [ARM_A, ARM_B],
+               "abc": [ARM_A, ARM_B, ARM_C]}
+
+
+def _arm_list(arms) -> list[str]:
+    """把 ``arms`` 解析成臂列表：``a`` / ``b`` / ``c`` / ``both``(=A+B) / ``abc``，
+    也允许逗号分隔（如 ``a,c``）。未知名 fail-closed 报错，不静默回落 A。"""
+    raw = str(arms or "both").strip().lower()
+    if raw in ARM_ALIASES:
+        return list(ARM_ALIASES[raw])
+    out: list[str] = []
+    for tok in raw.split(","):
+        tok = tok.strip().upper()
+        if tok not in (ARM_A, ARM_B, ARM_C):
+            raise ValueError(f"未知出场臂 {tok!r}（可选 a / b / c / both / abc）")
+        if tok not in out:
+            out.append(tok)
+    return out or [ARM_A]
+
+
+def _day_of(ts: str) -> str:
+    """把台账里的 ``entry_ts``（ISO，带 +08:00）转成日期字符串；解析不了返回空串。"""
+    try:
+        return datetime.fromisoformat(str(ts)).date().isoformat()
+    except (TypeError, ValueError):
+        return ""
+
+
 def _chain_at(puts: dict[str, dict], closes: dict[str, pd.Series],
               t: datetime) -> list[dict]:
     """某一时刻的 put 链（``bid`` 用 1m close 代理）。
@@ -340,6 +374,29 @@ def _chain_at(puts: dict[str, dict], closes: dict[str, pd.Series],
     return out
 
 
+def _chain_delta(contracts: dict[str, dict], closes: dict[str, pd.Series],
+                 t: datetime) -> tuple[list[dict], dict]:
+    """某一时刻带 |Δ| 的 put 链（历史段 ``mid`` = 1m close 代理）。
+
+    delta 需要**同一到期的 call 与 put** 一起才能算 parity 隐含远期 F，
+    所以这里遍历完整合约表（而不是只遍历 puts），算完后只返回 put 行。
+    失败分类（``no_f`` / ``no_iv`` / ``extreme_iv``）由调用方计入报告，
+    不静默当「没货」。
+    """
+    rows: list[dict] = []
+    for code, m in contracts.items():
+        s = closes.get(code)
+        px = s.get(t) if s is not None else None
+        if px is None or pd.isna(px) or px <= 0:
+            continue
+        rows.append({"code": code, "underlying": m["underlying"],
+                     "strike": m["strike"], "expiry": m["expiry"],
+                     "right": str(m.get("type") or "").upper(),
+                     "bid": float(px), "mid": float(px)})
+    stats = oc.attach_deltas(rows, t.date())
+    return [r for r in rows if r["right"] == "P"], stats
+
+
 def run(etf: pd.DataFrame, contracts: dict[str, dict],
         closes: dict[str, pd.Series], *, underlying: str,
         initial: float, params: PaperParams, arm: str = "A",
@@ -355,9 +412,34 @@ def run(etf: pd.DataFrame, contracts: dict[str, dict],
     if not puts:
         raise ValueError("合约表里没有可用的 put（检查 contracts 的 type 列与分片覆盖）")
 
-    etf = setup_by_session(etf, cmp_length=4)
+    # P1.6：标的层分层 —— 共享层参数不变，只把该标的的 profile 覆盖上去。
+    prof = pp.profile_of(underlying, params)
+    eff = pp.apply_to(params, prof)
+    rules = pp.rules_for_profile(arm, prof)
+    arm_eff = prof.exit_arm or arm
+    dd_mode = pp.needs_delta(prof)
+
+    # 臂 C = **固定持有**（Cycle Exit 对照臂）：未显式配 hold_n_days 时取预注册值 5。
+    # 不写默认值的话该臂只剩 DTE 强平 —— 那不是「固定持有期基线」，归因会错。
+    if arm_eff == ARM_C and int(eff.hold_n_days or 0) <= 0:
+        eff = replace(eff, hold_n_days=HOLD_N_DEFAULT)
+
+    engine = "base" if pp.needs_countdown(prof) else "futu"
+    etf = setup_by_session(etf, cmp_length=4, engine=engine)
     etf["prev_buy"] = etf["buy_setup_count"].shift(1).fillna(0)
-    etf["signal"] = (etf["buy_setup_count"] >= 9) & (etf["prev_buy"] < 9)
+    buy9 = (etf["buy_setup_count"] >= 9) & (etf["prev_buy"] < 9)
+    if engine == "base":
+        etf["prev_cd"] = etf["buy_countdown_count"].shift(1).fillna(0)
+        cd13 = (etf["buy_countdown_count"] >= 13) & (etf["prev_cd"] < 13)
+    else:
+        etf["prev_cd"] = 0
+        cd13 = pd.Series(False, index=etf.index)
+    if prof.signal == "cd13":
+        etf["signal"] = cd13
+    elif prof.signal == "buy9_or_cd13":
+        etf["signal"] = buy9 | cd13
+    else:
+        etf["signal"] = buy9
 
     # 「一浪」= 该标的从空仓到再次空仓；平仓后清位，允许下一浪再开
     wave_done: set[str] = set()
@@ -369,7 +451,20 @@ def run(etf: pd.DataFrame, contracts: dict[str, dict],
     dq: dict[str, list[str]] = {"eligible": [], "no_candidate": [],
                                 "no_option": [], "signal": [], "prem_gate": []}
 
+    def _chain(t: datetime) -> list[dict]:
+        """当前时刻的 put 链；需要 |Δ| 时现算（失败分类计入 stats，不静默）。"""
+        if not dd_mode:
+            return _chain_at(puts, closes, t)
+        rows, st = _chain_delta(contracts, closes, t)
+        stats["delta_ok"] += int(st.get("ok") or 0)
+        for key in ("no_f", "no_iv", "extreme_iv"):
+            stats[f"delta_{key}"] += int(st.get(key) or 0)
+        return rows
+
     n = len(etf)
+    # 交易日序列（升序、日期字符串）：臂 C 的「固定持有 N 个交易日」要用它数天数，
+    # 与 modelb_forward 的 horizon 结算同一套语义（exit_rules.trading_days_held）。
+    all_days = [[d] for d in sorted({x.date().isoformat() for x in etf["dt"]})]
     for i in range(1, n):
         row = etf.iloc[i]
         t: datetime = row["dt"]
@@ -404,12 +499,23 @@ def run(etf: pd.DataFrame, contracts: dict[str, dict],
         for code in list(led.shorts):
             sp = led.shorts[code]
             mark = sp.mark_px or sp.entry_px
-            if arm == ARM_B:
+            held = None
+            if "hold_n" in rules:
+                # 只在 hold_n 生效时算（默认关 ⇒ 不付这个成本）；找不到入场日
+                # 算不出来时记一笔 hold_na 并跳过本轮，不静默当「未到期」。
+                held = trading_days_held(all_days, _day_of(sp.entry_ts),
+                                         today.isoformat())
+                if held is None:
+                    stats["hold_na"] += 1
+                    held = 0
+            if arm_eff == ARM_B:
                 ok, why = should_close_high9(
-                    sp.to_dict(), mark, today, params,
-                    sell_setup=int(row.get("sell_setup_count") or 0))
+                    sp.to_dict(), mark, today, eff,
+                    sell_setup=int(row.get("sell_setup_count") or 0), rules=rules,
+                    held_trading_days=held)
             else:
-                ok, why = should_close(sp.to_dict(), mark, today, params)
+                ok, why = should_close(sp.to_dict(), mark, today, eff, rules=rules,
+                                       held_trading_days=held)
             if not ok:
                 continue
             try:
@@ -424,6 +530,8 @@ def run(etf: pd.DataFrame, contracts: dict[str, dict],
                     stats["tp"] += 1
                 elif why.startswith("high9_profit"):
                     stats["high9"] += 1
+                elif why.startswith("hold_n"):
+                    stats["hold_n"] += 1
                 else:
                     stats["dte_force"] += 1
                 wave_done.discard(sp.underlying)
@@ -433,18 +541,18 @@ def run(etf: pd.DataFrame, contracts: dict[str, dict],
             stats["signal"] += 1
             dq["signal"].append(today.isoformat())
             ok_cnt, _ = can_open([s.to_dict() for s in led.shorts.values()],
-                                 underlying, params)
+                                 underlying, eff)
             if not ok_cnt:
                 stats["block_quota"] += 1
-            elif params.max_per_wave and underlying in wave_done:
+            elif eff.max_per_wave and underlying in wave_done:
                 stats["block_wave"] += 1
             else:
-                chain = _chain_at(puts, closes, t)
+                chain = _chain(t)
                 # G2 最小权利金门（min_premium_ratio>0 时生效）：被它拦掉的档位
                 # 不计入候选，但要把「是门槛拦的」与「市场真没货」分开——
                 # 否则 0 成交看上去跟没信号一样。
                 g2: dict = {}
-                pick = pick_put(chain, spot, today, params, stats=g2)
+                pick = pick_put(chain, spot, today, eff, stats=g2)
                 if pick is None:
                     if g2.get("prem_gate"):
                         stats["block_prem"] += 1
@@ -454,11 +562,13 @@ def run(etf: pd.DataFrame, contracts: dict[str, dict],
                     r = led.sell_open(code=pick["code"], underlying=underlying,
                                       strike=pick["strike"], expiry=pick["expiry"],
                                       qty=1, bar_close=float(pick["bid"]), ts=ts,
-                                      mult=int(pick.get("mult") or params.mult),
+                                      mult=int(pick.get("mult") or eff.mult),
                                       mult_source="contracts_snapshot",
                                       dte_calendar=pick.get("dte_calendar"),
                                       dte_trading=pick.get("dte_trading"),
-                                      reason=f"buy9 setup={int(row['buy_setup_count'])}")
+                                      reason=(f"{prof.signal} setup="
+                                              f"{int(row['buy_setup_count'])}"
+                                              f" cd={int(row.get('buy_countdown_count') or 0)}"))
                     if r["ok"]:
                         stats["sell_open"] += 1
                         wave_done.add(underlying)
@@ -469,11 +579,11 @@ def run(etf: pd.DataFrame, contracts: dict[str, dict],
         if last_of_day:
             # 日级探针（只读）：该交易日到底有没有可选合约
             day_s = today.isoformat()
-            chain_probe = _chain_at(puts, closes, t)
+            chain_probe = _chain(t)
             g2p: dict = {}
             if not chain_probe:
                 dq["no_option"].append(day_s)
-            elif pick_put(chain_probe, spot, today, params, stats=g2p) is None:
+            elif pick_put(chain_probe, spot, today, eff, stats=g2p) is None:
                 # 把「因 G2 权利金门槛而无候选」单独分类：门开时这些天不算可成交日，
                 # 但必须在报告里看得见，不能静默变成「这市场没货」。
                 if g2p.get("prem_gate"):
@@ -491,6 +601,7 @@ def run(etf: pd.DataFrame, contracts: dict[str, dict],
     day_quality = {k: sorted(set(v)) for k, v in dq.items()}
     return {"ledger": led, "stats": dict(stats), "daily": daily,
             "day_quality": day_quality,
+            "profile": pp.snapshot(underlying, params),
             "cycle": led.cycle_stats(trading_days=trading_days,
                                       day_quality=day_quality)}
 
@@ -526,7 +637,8 @@ def _summary(res: dict, params: PaperParams, arm: str = ARM_A,
         f"| 卖出开仓 | {st.get('sell_open', 0)} |",
         f"| 买入平仓 | {st.get('buy_close', 0)} |",
         (f"| ↳ 止盈 | {st.get('tp', 0)} |" if arm == ARM_A
-         else f"| ↳ 高9 + 浮盈 | {st.get('high9', 0)} |"),
+         else (f"| ↳ 高9 + 浮盈 | {st.get('high9', 0)} |" if arm == ARM_B
+               else f"| ↳ 固定持有满期 | {st.get('hold_n', 0)} |")),
         f"| ↳ DTE 强平 | {st.get('dte_force', 0)} |",
         f"| 行权接货 | {st.get('assign', 0)} |",
         f"| 到期作废 | {st.get('settle_otm', 0)} |",
@@ -538,6 +650,10 @@ def _summary(res: dict, params: PaperParams, arm: str = ARM_A,
         f"| 拦：成交价非正 | {st.get('block_price', 0)} |",
         "",
     ]
+    if st.get('hold_na'):
+        # 不静默：算不出持有天数的轮次单独计数（入场日不在数据覆盖内）
+        lines.insert(len(lines) - 2,
+                     f"| ↳ 持有天数算不出（跳过）| {st.get('hold_na', 0)} |")
     if closes:
         avg = sum((f.get("realized") or 0) for f in closes) / len(closes)
         lines += [
@@ -638,6 +754,7 @@ def _arm_row(arm: str, res: dict) -> dict:
         "consistency": led.check_consistency(),
         "daily": res["daily"],
         "cycle": res.get("cycle") or {},
+        "profile": res.get("profile") or {},
         "shorts": [s.to_dict() for s in led.shorts.values()],
         "fills_detail": list(led.fills),
     }
@@ -685,20 +802,26 @@ def run_replay(*, etf_csv: str, opt_dirs, contracts_csv: str,
                min_dte: int | None = None, max_dte: int | None = None,
                dte_basis: str | None = None,
                min_premium_ratio: float | None = None,
+               profile: str | None = None,
                start: str | None = None, end: str | None = None,
                progress=None) -> dict:
     """高层入口：校验 → 载入 → 裁剪 → 跑臂 → 结构化结果 + markdown。
 
-    参数 ``arms``：``a`` / ``b`` / ``both``。规则参数留空 = ``PaperParams`` 默认。
+    参数 ``arms``：``a`` / ``b`` / ``c`` / ``both``(=A+B) / ``abc``(=A+B+C)，或逗号分隔。
+    规则参数留空 = ``PaperParams`` 默认。
     ``dte_basis``：``calendar``（默认，自然日，零行为变化）/ ``trading``
     （工作日近似，B1 研究基准）—— 只影响本次回放，不写回实时账本配置。
     ``min_premium_ratio``：G2 最小权利金门（净权利金 ÷ 往返成本 ≥ N）；留空/0 = 关。
+    ``profile``：标的 profile 名（见 :mod:`paper_profiles`）；留空 = 默认 profile，
+    与 P1.6 之前完全一致。
     """
     for p in [etf_csv, contracts_csv, *([opt_dirs] if isinstance(opt_dirs, str) else opt_dirs)]:
         if not p or not os.path.exists(str(p)):
             raise ValueError(f"路径不存在：{p}")
-    if arms not in ARMS_ALL:
-        raise ValueError(f"arms 只能是 {ARMS_ALL}（收到 {arms!r}）")
+    try:
+        _arm_list(arms)      # 逐项校验（未知名 fail-closed，不静默回落 A）
+    except ValueError as exc:
+        raise ValueError(f"{exc}；可选 {' / '.join(ARMS_ALL)}")
     try:
         initial = float(initial)
     except (TypeError, ValueError):
@@ -731,7 +854,11 @@ def run_replay(*, etf_csv: str, opt_dirs, contracts_csv: str,
             raise ValueError(
                 f"min_premium_ratio 须在 0–20（0 = 关，收到 {ratio!r}）")
         kwargs["min_premium_ratio"] = ratio
+    if profile:
+        # 单标的回放：把 profile 绑到本次标的上（未知名在 PaperParams 构造时 fail-closed）
+        kwargs["profile_map"] = {str(underlying): str(profile)}
     params = PaperParams(**kwargs)
+    prof = pp.profile_of(underlying, params)
 
     def _prog(stage, done=0, total=0, arm=""):
         if progress is not None:
@@ -741,8 +868,13 @@ def run_replay(*, etf_csv: str, opt_dirs, contracts_csv: str,
     etf_all = load_etf(etf_csv)
     _prog("load_contracts")
     contracts = load_contracts(contracts_csv, underlying)
-    codes = {c for c, m in contracts.items() if m["type"] == "P"}
-    if not codes:
+    put_codes = {c for c, m in contracts.items() if m["type"] == "P"}
+    codes = set(put_codes)
+    if pp.needs_delta(prof):
+        # |Δ| 选档要用**同一到期的 call 与 put** 一起算 parity 隐含远期，
+        # 否则 delta 算不出来（历史段没存 delta，只能现算）。
+        codes |= {c for c, m in contracts.items() if m["type"] == "C"}
+    if not put_codes:
         raise ValueError(f"合约清单里没有 {underlying} 的 put（检查 undl 列）")
     _prog("load_options")
     closes_all = load_option_closes(opt_dirs, underlying, codes)
@@ -761,7 +893,7 @@ def run_replay(*, etf_csv: str, opt_dirs, contracts_csv: str,
         "etf_bars": int(len(etf)),
         "opt_first": opt_first.strftime("%Y-%m-%d %H:%M"),
         "opt_last": opt_last.strftime("%Y-%m-%d %H:%M"),
-        "opt_codes": len(closes),
+        "opt_codes": len([c for c in closes if c in put_codes]),
         "overlap_first": max(etf["dt"].iloc[0], opt_first).strftime("%Y-%m-%d %H:%M"),
         "overlap_last": min(etf["dt"].iloc[-1], opt_last).strftime("%Y-%m-%d %H:%M"),
     }
@@ -783,7 +915,7 @@ def run_replay(*, etf_csv: str, opt_dirs, contracts_csv: str,
                      "该段只按 ETF 行情估值，不会开新仓。")
     window["notes"] = notes
 
-    arm_list = [ARM_A, ARM_B] if arms == "both" else ([ARM_B] if arms == "b" else [ARM_A])
+    arm_list = _arm_list(arms)
     results: dict[str, dict] = {}
     md_parts: list[str] = []
     for arm in arm_list:
@@ -809,6 +941,11 @@ def run_replay(*, etf_csv: str, opt_dirs, contracts_csv: str,
         " —— 该段买9 计入「拦：无合适合约」，**不进循环效率分母**",
         f"- 规则参数：止盈 {params.take_profit_pct:.0f}% · DTE 强平 ≤{params.force_close_dte} · "
         f"到期窗口 [{params.min_dte}, {params.max_dte}] · 每浪 {params.max_per_wave}",
+        (f"- 标的 profile：**{prof.name}** — {prof.label}"
+         f"（信号 {prof.signal} · 选档 {prof.pick_mode}"
+         + (f" |Δ|{prof.delta_target:g}±{prof.delta_band:g}"
+            if prof.pick_mode == "delta" else "")
+         + (" · 到期接货（不执行 DTE 强平）" if prof.accept_assignment else "") + "）"),
         (f"- G2 最小权利金门：**≥ {params.min_premium_ratio:g}× 往返成本**"
          f"（往返成本 {params.round_trip_cost:.2f} 元/张 = 往返费 {params.fee_round_trip:.2f} + 2 tick）"
          if float(params.min_premium_ratio or 0) > 0
@@ -820,10 +957,15 @@ def run_replay(*, etf_csv: str, opt_dirs, contracts_csv: str,
     ]
     if notes:
         head += ["## ⚠ 数据窗口提示", ""] + [f"- {n}" for n in notes] + [""]
-    if len(arm_list) == 2:
-        head += ["## 两臂对照", "",
-                 "两臂共用同一份 ETF 1m 与期权行情、同一套入场与选档规则，**只差止盈条件**：",
-                 f"- A = {ARM_LABELS[ARM_A]}", f"- B = {ARM_LABELS[ARM_B]}", "",
+    if ARM_C in arm_list:
+        head.insert(len(head) - 1,
+                    f"- 臂 C（固定持有）：持有满 **{int(params.hold_n_days or HOLD_N_DEFAULT)} "
+                    "个交易日**买回（人工预注册固定值，非扫参结果；与 DTE 强平取较早者）")
+    if len(arm_list) >= 2:
+        head += [f"## {'两臂' if len(arm_list) == 2 else '多臂'}对照", "",
+                 "各臂共用同一份 ETF 1m 与期权行情、同一套入场与选档规则，**只差出场规则**："]
+        head += [f"- {a} = {ARM_LABELS.get(a, a)}" for a in arm_list]
+        head += ["",
                  "| 臂 | 净值 | 收益率 | 已实现 | 未实现 | 成交笔数 | 平仓笔数 | 胜 | 胜率 |",
                  "|:--|--:|--:|--:|--:|--:|--:|--:|--:|"]
         for arm in arm_list:
@@ -831,7 +973,10 @@ def run_replay(*, etf_csv: str, opt_dirs, contracts_csv: str,
             head.append(f"| {arm} | {r['equity']:,.2f} | {r['return_pct']:+.4f}% | "
                         f"{r['realized']:,.2f} | {r['unrealized']:,.2f} | {r['fills']} | "
                         f"{r['closes']} | {r['wins']} | {r['win_rate']:.1f}% |")
-        head += ["", "---", ""]
+        head += ["",
+                 "> 逐格独立：每格自建账本、各自从同一初始资金起步，"
+                 "**不得相加、不得跨臂平均、不得跨标的合并**；样本未达门槛时只能读方向。",
+                 "", "---", ""]
 
     markdown = ("\n".join(head) + "\n" + "\n".join(md_parts) + "\n"
                 + "## 口径与数据限制（读数前必看）\n\n" + "\n".join(CAVEATS) + "\n")
@@ -851,6 +996,7 @@ def run_replay(*, etf_csv: str, opt_dirs, contracts_csv: str,
         },
         "data_window": window,
         "arms": results,
+        "profile": pp.snapshot(underlying, params),
         "dte_basis": params.dte_basis,
         "markdown": markdown,
     }
@@ -924,6 +1070,10 @@ def resolve_inputs(body: dict, *, root: str | Path | None = None) -> dict:
             raise ValueError(
                 f"dte_basis 只能是 {' / '.join(DTE_BASES)}（收到 {db!r}）")
         out["dte_basis"] = db
+    pf = body.get("profile")
+    if pf not in (None, ""):
+        # 未知名 / 非法 profile 在入口 fail-closed（列出可选值），不静默回退默认
+        out["profile"] = pp.resolve(str(pf).strip()).name if str(pf).strip() != "default" else ""
     return out
 
 
@@ -1069,10 +1219,14 @@ def main(argv: list[str] | None = None) -> int:
                     help="DTE 口径：calendar（默认，自然日）/ trading（工作日近似）")
     ap.add_argument("--prem", type=float, default=None,
                     help="G2 最小权利金倍数（净权利金 ÷ 往返成本）；0/留空 = 关")
+    ap.add_argument("--profile", default="",
+                    help="标的 profile 名（留空 = 默认；可选：" +
+                         " / ".join(pp.PROFILES) + "）")
     ap.add_argument("--start", default="", help="YYYY-MM-DD（含）")
     ap.add_argument("--end", default="", help="YYYY-MM-DD（含）")
     ap.add_argument("--out", default="", help="写 markdown 到该路径（默认打印）")
-    ap.add_argument("--arm", choices=list(ARMS_ALL), default="a")
+    ap.add_argument("--arm", choices=list(ARMS_ALL), default="a",
+                    help="出场臂：a / b / c / both / abc")
     a = ap.parse_args(argv)
 
     dirs = [d for d in (a.opt_dirs or "").split(",") if d.strip()] or [a.opt_dir]
@@ -1083,6 +1237,7 @@ def main(argv: list[str] | None = None) -> int:
             tp=a.tp, force_dte=a.force_dte, min_dte=a.min_dte, max_dte=a.max_dte,
             dte_basis=a.dte_basis,
             min_premium_ratio=a.prem,
+            profile=a.profile or None,
             start=a.start or None, end=a.end or None,
             progress=_cli_progress)
     except ValueError as e:
