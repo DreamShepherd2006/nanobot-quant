@@ -814,6 +814,7 @@ def run_replay(*, etf_csv: str, opt_dirs, contracts_csv: str,
                dte_basis: str | None = None,
                min_premium_ratio: float | None = None,
                profile: str | None = None,
+               profile_map: dict | None = None,
                start: str | None = None, end: str | None = None,
                progress=None) -> dict:
     """高层入口：校验 → 载入 → 裁剪 → 跑臂 → 结构化结果 + markdown。
@@ -825,6 +826,9 @@ def run_replay(*, etf_csv: str, opt_dirs, contracts_csv: str,
     ``min_premium_ratio``：G2 最小权利金门（净权利金 ÷ 往返成本 ≥ N）；留空/0 = 关。
     ``profile``：标的 profile 名（见 :mod:`paper_profiles`）；留空 = 默认 profile，
     与 P1.6 之前完全一致。
+    ``profile_map``：``{标的: profile 名}`` 绑定表（页面传持久化配置里的绑定）；
+    显式 ``profile`` 对该标的**覆盖**表里的值 —— 面板绑定与实际执行必须同源，
+    否则会重演「页面显示 588000=high_vol_cd13、回放实际跑 default」这类静默分叉。
     """
     for p in [etf_csv, contracts_csv, *([opt_dirs] if isinstance(opt_dirs, str) else opt_dirs)]:
         if not p or not os.path.exists(str(p)):
@@ -865,9 +869,21 @@ def run_replay(*, etf_csv: str, opt_dirs, contracts_csv: str,
             raise ValueError(
                 f"min_premium_ratio 须在 0–20（0 = 关，收到 {ratio!r}）")
         kwargs["min_premium_ratio"] = ratio
+    # 标的 ↔ profile 绑定：先铺持久化绑定表，再用本次显式 profile 覆盖本标的
+    # （未知名在 PaperParams 构造时 fail-closed，不静默回退默认）。
+    merged_pm: dict[str, str] = {}
+    if isinstance(profile_map, dict):
+        for _k, _v in profile_map.items():
+            _ks, _vs = str(_k).strip().upper(), str(_v).strip()
+            if _ks and _vs and _vs != "default":
+                merged_pm[_ks] = _vs
+    elif profile_map not in (None, ""):
+        raise ValueError(
+            f"profile_map 必须是 {{标的: profile 名}} 字典（收到 {type(profile_map).__name__}）")
     if profile:
-        # 单标的回放：把 profile 绑到本次标的上（未知名在 PaperParams 构造时 fail-closed）
-        kwargs["profile_map"] = {str(underlying): str(profile)}
+        merged_pm[str(underlying).strip().upper()] = str(profile)
+    if merged_pm:
+        kwargs["profile_map"] = merged_pm
     params = PaperParams(**kwargs)
     prof = pp.profile_of(underlying, params)
 
@@ -1037,6 +1053,7 @@ def _cell_row(sym: str, arm: str, row: dict, params: dict | None = None) -> dict
         "consistency_ok": bool((row.get("consistency") or {}).get("ok")),
         # 逐格生效参数快照：profile 按标的绑定时各格规则可不同，不得只报一份
         "params": {
+            "profile": p.get("profile") or "default",
             "dte_basis": p.get("dte_basis"),
             "pick_mode": p.get("pick_mode"),
             "delta_target": p.get("delta_target"),
@@ -1083,15 +1100,16 @@ def _matrix_markdown(syms: list[str], per_symbol: dict, cells: list[dict],
         f"（{_e('dte_basis', params.dte_basis)}）· profile {eff0.get('profile') or 'default'}",
         "",
         "## 矩阵（逐格独立）", "",
-        "| 标的 | 臂 | 净值 | 收益率 | 已实现 | 未实现 | 成交 | 平仓 | 胜率 | 可成交日 | 空仓率 | 一致性 |",
-        "|:--|:--|--:|--:|--:|--:|--:|--:|--:|--:|--:|:--|",
+        "| 标的 | 臂 | profile | 净值 | 收益率 | 已实现 | 未实现 | 成交 | 平仓 | 胜率 | 可成交日 | 空仓率 | 一致性 |",
+        "|:--|:--|:--|--:|--:|--:|--:|--:|--:|--:|--:|--:|:--|",
     ]
     for c in cells:
         arm_txt = str(c["arm"])
         if c.get("arm_effective") and c["arm_effective"] != c["arm"]:
             arm_txt += f"（实走 {c['arm_effective']}）"
         head.append(
-            f"| {c['underlying']} | {arm_txt} | {c['equity']:,.2f} | {c['return_pct']:+.4f}% | "
+            f"| {c['underlying']} | {arm_txt} | {(c.get('params') or {}).get('profile') or 'default'} | "
+            f"{c['equity']:,.2f} | {c['return_pct']:+.4f}% | "
             f"{c['realized']:,.2f} | {c['unrealized']:,.2f} | {c['fills']} | {c['closes']} | "
             f"{c['win_rate']:.1f}% | {_dash(c['eligible_days'])} | "
             f"{_dash(c['idle_rate_eligible_pct'], '{:.2f}%')} | "
@@ -1134,6 +1152,7 @@ def run_matrix(*, cells, opt_dirs, contracts_csv, initial: float = DEFAULT_INITI
                min_dte: int | None = None, max_dte: int | None = None,
                dte_basis: str | None = None, min_premium_ratio: float | None = None,
                profile: str | None = None,
+               profile_map: dict | None = None,
                start: str | None = None, end: str | None = None,
                progress=None) -> dict:
     """B1-A 评估矩阵：一次跑完「标的 × 臂」的全部格，逐格独立输出。
@@ -1177,6 +1196,7 @@ def run_matrix(*, cells, opt_dirs, contracts_csv, initial: float = DEFAULT_INITI
             min_dte=min_dte, max_dte=max_dte, dte_basis=dte_basis,
             min_premium_ratio=min_premium_ratio,
             profile=(cell.get("profile") or profile),
+            profile_map=profile_map,
             start=start, end=end, progress=_prog)
         syms.append(sym)
         rec = {"underlying": sym, "etf_csv": str(cell["etf_csv"])}
@@ -1253,11 +1273,15 @@ def run_matrix(*, cells, opt_dirs, contracts_csv, initial: float = DEFAULT_INITI
     }
 
 
-def resolve_inputs(body: dict, *, root: str | Path | None = None) -> dict:
+def resolve_inputs(body: dict, *, root: str | Path | None = None,
+                   profile_map: dict | None = None) -> dict:
     """把页面提交的路径校验成 :func:`run_replay` 的 kwargs。
 
     只允许 ``data_root`` 之下的 CSV（页面下拉本来就只给这些），任何越界路径
     fail-closed 拒绝 —— 端点只读，但没必要给一个能读任意文件的入口。
+
+    ``profile_map``：默认绑定表（页面传入持久化 config 里的 ``profile_map``）。
+    请求体里的 ``profile_map`` 优先于它；两者都只接受本次回放的标的。
     """
     if not isinstance(body, dict):
         raise ValueError("请求体必须是对象")
@@ -1325,6 +1349,32 @@ def resolve_inputs(body: dict, *, root: str | Path | None = None) -> dict:
         # 未知名 / 非法 profile 在入口 fail-closed（列出可选值），不静默回退默认
         shared["profile"] = pp.resolve(str(pf).strip()).name if str(pf).strip() != "default" else ""
 
+    # 标的 ↔ profile 绑定：请求体显式给的优先，其次用调用方传入的默认表
+    # （页面 → 持久化 config）。只绑本次回放的标的，拼错即 fail-closed ——
+    # 静默忽略一个绑错的 key，就等于「以为在跑 cd13、实际在跑默认」。
+    _pm_src = body.get("profile_map")
+    if _pm_src in (None, ""):
+        _pm_src = profile_map
+    _pmap: dict[str, str] = {}
+    if _pm_src not in (None, ""):
+        if not isinstance(_pm_src, dict):
+            raise ValueError(
+                f"profile_map 必须是 {{标的: profile 名}} 字典（收到 {type(_pm_src).__name__}）")
+        for _k, _v in _pm_src.items():
+            _ks, _vs = str(_k).strip().upper(), str(_v).strip()
+            if not _ks or not _vs or _vs == "default":
+                continue
+            _pmap[_ks] = pp.resolve(_vs).name
+
+    def _bind(known) -> None:
+        if not _pmap:
+            return
+        unknown = sorted(set(_pmap) - set(known))
+        if unknown:
+            raise ValueError(
+                f"profile_map 含本次未回放的标的 {unknown}（本次：{sorted(known)}）")
+        shared["profile_map"] = dict(_pmap)
+
     if is_matrix:
         # 矩阵模式：underlyings = [{symbol, etf_csv}, ...]（也可传 {symbol: etf_csv}）
         if isinstance(raw_cells, dict):
@@ -1355,11 +1405,13 @@ def resolve_inputs(body: dict, *, root: str | Path | None = None) -> dict:
         if len(cells) == 1:
             # 只选了一个标的 = 旧单标的回放（行为与页面上线前一致；矩阵只用于 ≥2 格）
             only = cells[0]
+            _bind([only["underlying"]])
             out = {"etf_csv": only["etf_csv"], "underlying": only["underlying"]}
             out.update(shared)
             if only.get("profile"):
                 out["profile"] = only["profile"]
             return out
+        _bind(syms)
         shared["cells"] = cells
         return shared
 
@@ -1369,6 +1421,7 @@ def resolve_inputs(body: dict, *, root: str | Path | None = None) -> dict:
     }
     if not re.match(r"^\d{6}\.[A-Z]{2}$", out["underlying"]):
         raise ValueError(f"标的格式应为 510050.SH（收到 {out['underlying']!r}）")
+    _bind([out["underlying"]])
     out.update(shared)
     return out
 
@@ -1542,6 +1595,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--profile", default="",
                     help="标的 profile 名（留空 = 默认；可选：" +
                          " / ".join(pp.PROFILES) + "）")
+    ap.add_argument("--profiles", default="",
+                    help="按标的绑定 profile，如 510050.SH=rent_low_vol,588000.SH=high_vol_cd13"
+                         "（与页面「标的 profile 绑定」同语义）")
     ap.add_argument("--start", default="", help="YYYY-MM-DD（含）")
     ap.add_argument("--end", default="", help="YYYY-MM-DD（含）")
     ap.add_argument("--out", default="", help="写 markdown 到该路径（默认打印）")
@@ -1550,6 +1606,15 @@ def main(argv: list[str] | None = None) -> int:
     a = ap.parse_args(argv)
 
     dirs = [d for d in (a.opt_dirs or "").split(",") if d.strip()] or [a.opt_dir]
+    pmap: dict[str, str] = {}
+    for item in (a.profiles or "").split(","):
+        if not item.strip():
+            continue
+        if "=" not in item:
+            print(f"[replay] --profiles 每项应为 标的=profile（收到 {item!r}）", file=sys.stderr)
+            return 2
+        k, v = item.split("=", 1)
+        pmap[k.strip().upper()] = v.strip()
     try:
         payload = run_replay(
             etf_csv=a.etf_csv, opt_dirs=dirs, contracts_csv=a.contracts,
@@ -1558,6 +1623,7 @@ def main(argv: list[str] | None = None) -> int:
             dte_basis=a.dte_basis,
             min_premium_ratio=a.prem,
             profile=a.profile or None,
+            profile_map=pmap or None,
             start=a.start or None, end=a.end or None,
             progress=_cli_progress)
     except ValueError as e:

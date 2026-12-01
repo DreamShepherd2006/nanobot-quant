@@ -296,3 +296,85 @@ def test_job_summary_single_mode_unchanged():
                               "closes": 0, "wins": 0}}}
     assert prp._job_summary(payload) == {
         "A": {"equity": 1.0, "return_pct": 0.0, "closes": 0, "wins": 0}}
+
+
+# ── 标的 ↔ profile 绑定（页面绑定必须真的传到回放） ─────────
+
+
+def test_profile_map_binding_applied_in_matrix(dataset):
+    """页面「标的 profile 绑定」必须传到回放，否则 588000 会静默跑 default。"""
+    out = prp.run_matrix(
+        cells=[{"underlying": "510050.SH", "etf_csv": str(dataset["etf_a"])},
+               {"underlying": "588000.SH", "etf_csv": str(dataset["etf_b"])}],
+        profile_map={"510050.SH": "rent_low_vol", "588000.SH": "high_vol_cd13"},
+        **_common(dataset, initial=500000, arms="ab"))
+    pbs = out["input"]["params_by_symbol"]
+    assert pbs["510050.SH"]["profile"] == "rent_low_vol"
+    assert pbs["588000.SH"]["profile"] == "high_vol_cd13"
+    # cd13 通路 / 接货口径真的进了生效参数，不是只改了个名字
+    assert pbs["588000.SH"]["signal"] == "cd13"
+    assert pbs["588000.SH"]["accept_assignment"] is True
+    assert pbs["588000.SH"]["pick_mode"] == "delta"
+    # 逐格快照与矩阵表都要看得到 profile（显示层与执行层同源）
+    rows = {(c["underlying"], c["arm"]): c for c in out["matrix"]["cells"]}
+    assert rows[("588000.SH", "A")]["params"]["profile"] == "high_vol_cd13"
+    assert rows[("510050.SH", "A")]["params"]["profile"] == "rent_low_vol"
+    assert "| 标的 | 臂 | profile |" in out["markdown"]
+    assert "high_vol_cd13" in out["markdown"]
+
+
+def test_explicit_cell_profile_overrides_map(dataset):
+    """逐格显式 profile 优先于绑定表（单次实验可临时覆盖，不改配置）。"""
+    out = prp.run_matrix(
+        cells=[{"underlying": "510050.SH", "etf_csv": str(dataset["etf_a"]),
+                "profile": "b1a"},
+               {"underlying": "588000.SH", "etf_csv": str(dataset["etf_b"])}],
+        profile_map={"510050.SH": "rent_low_vol", "588000.SH": "high_vol_cd13"},
+        **_common(dataset, initial=500000, arms="a"))
+    pbs = out["input"]["params_by_symbol"]
+    assert pbs["510050.SH"]["profile"] == "b1a"
+    assert pbs["588000.SH"]["profile"] == "high_vol_cd13"
+
+
+def test_run_replay_uses_profile_map(dataset):
+    out = prp.run_replay(
+        etf_csv=str(dataset["etf_b"]), underlying="588000.SH",
+        profile_map={"588000.SH": "high_vol_cd13"},
+        **_common(dataset, initial=500000, arms="a"))
+    assert out["profile"]["profile"] == "high_vol_cd13"
+    assert "dte_force" not in out["profile"]["rules"]
+
+
+def test_run_replay_rejects_bad_profile_map(dataset):
+    kw = _common(dataset, initial=500000, arms="a")
+    with pytest.raises(ValueError, match="profile_map 必须是"):
+        prp.run_replay(etf_csv=str(dataset["etf_a"]), underlying="510050.SH",
+                       profile_map=["510050.SH=rent_low_vol"], **kw)
+    with pytest.raises(ValueError, match="未知 profile"):
+        prp.run_replay(etf_csv=str(dataset["etf_a"]), underlying="510050.SH",
+                       profile_map={"510050.SH": "nope"}, **kw)
+
+
+def test_resolve_inputs_binds_profile_map(dataset):
+    body = {"underlyings": [{"symbol": "510050.SH", "etf_csv": str(dataset["etf_a"])},
+                            {"symbol": "588000.SH", "etf_csv": str(dataset["etf_b"])}],
+            "opt_dirs": [str(dataset["opt_dir"])],
+            "contracts_csv": str(dataset["contracts"])}
+    out = prp.resolve_inputs(body, root=dataset["root"],
+                             profile_map={"588000.SH": "high_vol_cd13"})
+    assert out["profile_map"] == {"588000.SH": "high_vol_cd13"}
+    # 请求体显式给的优先于调用方默认值
+    out2 = prp.resolve_inputs({**body, "profile_map": {"510050.SH": "b1a"}},
+                              root=dataset["root"],
+                              profile_map={"588000.SH": "high_vol_cd13"})
+    assert out2["profile_map"] == {"510050.SH": "b1a"}
+    # 未回放标的 / 未知名 profile 一律 fail-closed，不静默忽略
+    with pytest.raises(ValueError, match="未回放"):
+        prp.resolve_inputs(body, root=dataset["root"],
+                           profile_map={"000001.SZ": "b1a"})
+    with pytest.raises(ValueError, match="未知 profile"):
+        prp.resolve_inputs(body, root=dataset["root"],
+                           profile_map={"588000.SH": "nope"})
+    with pytest.raises(ValueError, match="profile_map 必须是"):
+        prp.resolve_inputs({**body, "profile_map": "588000.SH=high_vol_cd13"},
+                           root=dataset["root"])
