@@ -69,6 +69,8 @@ DATASET_CACHE_S = 60.0              # 数据集扫描缓存（页面会反复刷
 DEFAULT_UNDERLYING = "510050.SH"
 DEFAULT_INITIAL = SIM_CAPITAL_BASELINE   # §33.87.14：研究层统一资金基准
 ARMS_ALL = ("a", "b", "c", "both", "abc")
+MATRIX_VERSION = 1                  # B1-A 评估矩阵载荷版本
+MAX_MATRIX_SYMBOLS = 8              # 一次矩阵最多几个标的（防误选整批拖死回放）
 
 DATA_ROOT_CANDIDATES = (
     "/data/legion/ashare_data",
@@ -728,6 +730,15 @@ CAVEATS = [
 ]
 
 
+# B1-A 评估矩阵的不变量：写进载荷与报告，页面/对话读数前先看到这些
+MATRIX_GUARDS = (
+    "逐格独立：每个（标的 × 臂）自建账本、各自从同一初始资金起步，互不影响。",
+    "不得相加、不得跨臂平均、不得跨标的合并——格与格之间不是同一个账户。",
+    "每格样本量不同（成交 / 平仓笔数、可成交日），样本未达门槛时只能读方向，不能当收益结论。",
+    "机制验收阶段：只验证链路与可观测性，不做参数裁决（哪条臂 / 什么参数留到参数优化阶段）。",
+)
+
+
 def _arm_row(arm: str, res: dict) -> dict:
     led: PaperLedger = res["ledger"]
     snap = led.snapshot()
@@ -803,6 +814,7 @@ def run_replay(*, etf_csv: str, opt_dirs, contracts_csv: str,
                dte_basis: str | None = None,
                min_premium_ratio: float | None = None,
                profile: str | None = None,
+               profile_map: dict | None = None,
                start: str | None = None, end: str | None = None,
                progress=None) -> dict:
     """高层入口：校验 → 载入 → 裁剪 → 跑臂 → 结构化结果 + markdown。
@@ -814,6 +826,9 @@ def run_replay(*, etf_csv: str, opt_dirs, contracts_csv: str,
     ``min_premium_ratio``：G2 最小权利金门（净权利金 ÷ 往返成本 ≥ N）；留空/0 = 关。
     ``profile``：标的 profile 名（见 :mod:`paper_profiles`）；留空 = 默认 profile，
     与 P1.6 之前完全一致。
+    ``profile_map``：``{标的: profile 名}`` 绑定表（页面传持久化配置里的绑定）；
+    显式 ``profile`` 对该标的**覆盖**表里的值 —— 面板绑定与实际执行必须同源，
+    否则会重演「页面显示 588000=high_vol_cd13、回放实际跑 default」这类静默分叉。
     """
     for p in [etf_csv, contracts_csv, *([opt_dirs] if isinstance(opt_dirs, str) else opt_dirs)]:
         if not p or not os.path.exists(str(p)):
@@ -854,9 +869,21 @@ def run_replay(*, etf_csv: str, opt_dirs, contracts_csv: str,
             raise ValueError(
                 f"min_premium_ratio 须在 0–20（0 = 关，收到 {ratio!r}）")
         kwargs["min_premium_ratio"] = ratio
+    # 标的 ↔ profile 绑定：先铺持久化绑定表，再用本次显式 profile 覆盖本标的
+    # （未知名在 PaperParams 构造时 fail-closed，不静默回退默认）。
+    merged_pm: dict[str, str] = {}
+    if isinstance(profile_map, dict):
+        for _k, _v in profile_map.items():
+            _ks, _vs = str(_k).strip().upper(), str(_v).strip()
+            if _ks and _vs and _vs != "default":
+                merged_pm[_ks] = _vs
+    elif profile_map not in (None, ""):
+        raise ValueError(
+            f"profile_map 必须是 {{标的: profile 名}} 字典（收到 {type(profile_map).__name__}）")
     if profile:
-        # 单标的回放：把 profile 绑到本次标的上（未知名在 PaperParams 构造时 fail-closed）
-        kwargs["profile_map"] = {str(underlying): str(profile)}
+        merged_pm[str(underlying).strip().upper()] = str(profile)
+    if merged_pm:
+        kwargs["profile_map"] = merged_pm
     params = PaperParams(**kwargs)
     prof = pp.profile_of(underlying, params)
 
@@ -1002,11 +1029,259 @@ def run_replay(*, etf_csv: str, opt_dirs, contracts_csv: str,
     }
 
 
-def resolve_inputs(body: dict, *, root: str | Path | None = None) -> dict:
+def _cell_row(sym: str, arm: str, row: dict, params: dict | None = None) -> dict:
+    cyc = row.get("cycle") or {}
+    p = params or {}
+    hold_n = int(p.get("hold_n_days") or 0)
+    if arm == ARM_C and not hold_n:
+        hold_n = HOLD_N_DEFAULT          # 臂 C 未显式配置时回放取预注册值
+    return {
+        "underlying": sym,
+        "arm": arm,
+        "label": row.get("label") or ARM_LABELS.get(arm, arm),
+        "equity": row["equity"],
+        "return_pct": row["return_pct"],
+        "realized": row["realized"],
+        "unrealized": row["unrealized"],
+        "fills": row["fills"],
+        "closes": row["closes"],
+        "wins": row["wins"],
+        "win_rate": row["win_rate"],
+        "eligible_days": cyc.get("eligible_days"),
+        "idle_rate_eligible_pct": cyc.get("idle_rate_eligible_pct"),
+        "signal_days": cyc.get("signal_days"),
+        "consistency_ok": bool((row.get("consistency") or {}).get("ok")),
+        # 逐格生效参数快照：profile 按标的绑定时各格规则可不同，不得只报一份
+        "params": {
+            "profile": p.get("profile") or "default",
+            "dte_basis": p.get("dte_basis"),
+            "pick_mode": p.get("pick_mode"),
+            "delta_target": p.get("delta_target"),
+            "delta_band": p.get("delta_band"),
+            "min_distance_pct": p.get("min_distance_pct"),
+            "min_dte": p.get("min_dte"),
+            "max_dte": p.get("max_dte"),
+            "force_close_dte": p.get("force_close_dte"),
+            "take_profit_pct": p.get("take_profit_pct"),
+            "hold_n_days": hold_n,
+            "min_premium_ratio": p.get("min_premium_ratio"),
+            "max_per_wave": p.get("max_per_wave"),
+            "profile": p.get("profile") or "default",
+            "signal": p.get("signal"),
+            "accept_assignment": bool(p.get("accept_assignment")),
+        },
+    }
+
+
+def _matrix_markdown(syms: list[str], per_symbol: dict, cells: list[dict],
+                     arm_list: list[str], params: PaperParams, initial: float,
+                     params_by_sym: dict | None = None,
+                     guards: list[str] | None = None) -> str:
+    pbs = params_by_sym or {}
+    eff0 = pbs.get(syms[0]) or {}
+
+    def _e(key, default):
+        v = eff0.get(key)
+        return default if v is None else v
+
+    def _dash(v, fmt="{}") -> str:
+        return "—" if v is None else fmt.format(v)
+
+    head = [
+        f"# B1-A 评估矩阵（{len(syms)} 标的 × {len(arm_list)} 臂 = {len(cells)} 格）", "",
+        f"- 生成时间：{_now_iso()}",
+        f"- 初始资金：{float(initial):,.2f} 元（每格各自独立起步，互不影响）",
+        f"- 臂：{' / '.join(f'{a}（{ARM_LABELS.get(a, a)}）' for a in arm_list)}",
+        f"- 规则参数（首个标的生效值）：止盈 {_e('take_profit_pct', params.take_profit_pct):.0f}% · "
+        f"DTE 强平 ≤{_e('force_close_dte', params.force_close_dte)} · "
+        f"到期窗口 [{_e('min_dte', params.min_dte)}, {_e('max_dte', params.max_dte)}] · "
+        f"每浪 {_e('max_per_wave', params.max_per_wave)} · "
+        f"DTE 口径 {('交易日' if _e('dte_basis', params.dte_basis) == 'trading' else '自然日')}"
+        f"（{_e('dte_basis', params.dte_basis)}）· profile {eff0.get('profile') or 'default'}",
+        "",
+        "## 矩阵（逐格独立）", "",
+        "| 标的 | 臂 | profile | 净值 | 收益率 | 已实现 | 未实现 | 成交 | 平仓 | 胜率 | 可成交日 | 空仓率 | 一致性 |",
+        "|:--|:--|:--|--:|--:|--:|--:|--:|--:|--:|--:|--:|:--|",
+    ]
+    for c in cells:
+        arm_txt = str(c["arm"])
+        if c.get("arm_effective") and c["arm_effective"] != c["arm"]:
+            arm_txt += f"（实走 {c['arm_effective']}）"
+        head.append(
+            f"| {c['underlying']} | {arm_txt} | {(c.get('params') or {}).get('profile') or 'default'} | "
+            f"{c['equity']:,.2f} | {c['return_pct']:+.4f}% | "
+            f"{c['realized']:,.2f} | {c['unrealized']:,.2f} | {c['fills']} | {c['closes']} | "
+            f"{c['win_rate']:.1f}% | {_dash(c['eligible_days'])} | "
+            f"{_dash(c['idle_rate_eligible_pct'], '{:.2f}%')} | "
+            f"{'✅' if c['consistency_ok'] else '❌'} |")
+    head += ["", "## 逐标的区间与覆盖", "",
+             "| 标的 | ETF 区间 | 1m 根数 | 期权覆盖 | 有效重叠 | 可成交日 |",
+             "|:--|:--|--:|:--|:--|--:|"]
+    for sym in syms:
+        w = per_symbol[sym]["data_window"]
+        head.append(f"| {sym} | {w['etf_first']} ~ {w['etf_last']} | {w['etf_bars']} | "
+                    f"{w['opt_first']} ~ {w['opt_last']} | "
+                    f"{w['overlap_first']} ~ {w['overlap_last']} | {_dash(w.get('overlap_days'))} |")
+    head += ["", "## 读法与限制（逐格读数前必看）", "",
+             *[f"- {g}" for g in (guards if guards is not None else MATRIX_GUARDS)]]
+    if len({json.dumps(v, sort_keys=True, ensure_ascii=False) for v in pbs.values()}) > 1:
+        head += ["", "### 逐标的生效参数（各格规则不同，逐行核对）", "",
+                 "| 标的 | 选档 | Δ 目标±带宽 | 虚值% | DTE 窗口 | 强平 | 止盈 | 持有 N | 每浪 | 权利金比 | DTE 口径 |",
+                 "|:--|:--|:--|--:|:--|--:|--:|--:|--:|--:|:--|"]
+        for sym in syms:
+            p = pbs.get(sym) or {}
+            hold = int(p.get("hold_n_days") or 0)
+            if ARM_C in arm_list and not hold:
+                hold = HOLD_N_DEFAULT
+            head.append(
+                f"| {sym} | {p.get('pick_mode')} | {p.get('delta_target')}±{p.get('delta_band')} | "
+                f"{p.get('min_distance_pct')} | [{p.get('min_dte')}, {p.get('max_dte')}] | "
+                f"{p.get('force_close_dte')} | {p.get('take_profit_pct')}% | "
+                f"{hold} | {p.get('max_per_wave')} | "
+                f"{p.get('min_premium_ratio')} | {p.get('dte_basis')} |")
+    head += ["", ""]
+    detail = []
+    for sym in syms:
+        detail += [f"## 逐标的明细 — {sym}", "", per_symbol[sym]["markdown"].rstrip(), ""]
+    return ("\n".join(head + detail)
+            + "\n## 口径与数据限制（读数前必看）\n\n" + "\n".join(CAVEATS) + "\n")
+
+
+def run_matrix(*, cells, opt_dirs, contracts_csv, initial: float = DEFAULT_INITIAL,
+               arms: str = "both", tp: float | None = None, force_dte: int | None = None,
+               min_dte: int | None = None, max_dte: int | None = None,
+               dte_basis: str | None = None, min_premium_ratio: float | None = None,
+               profile: str | None = None,
+               profile_map: dict | None = None,
+               start: str | None = None, end: str | None = None,
+               progress=None) -> dict:
+    """B1-A 评估矩阵：一次跑完「标的 × 臂」的全部格，逐格独立输出。
+
+    ``cells`` = ``[{"underlying": "510050.SH", "etf_csv": "..."}, ...]``；
+    每格就调一次 :func:`run_replay`（同一套入场/选档/出场代码，不另写一份），
+    本函数只负责编排与**逐格并列展示**：不做跨格合计 / 平均 / 合并，
+    与 B1-A 的「逐格独立」口径一致（见 :data:`MATRIX_GUARDS`）。
+
+    单标的回放仍直接走 :func:`run_replay`（页面只选一个标的时即如此），
+    矩阵只是多标的的编排层，决策路径不变。
+    """
+    if not isinstance(cells, (list, tuple)) or not cells:
+        raise ValueError("矩阵至少需要一个标的（cells 不能为空）")
+    if len(cells) > MAX_MATRIX_SYMBOLS:
+        raise ValueError(f"一次矩阵最多 {MAX_MATRIX_SYMBOLS} 个标的（收到 {len(cells)}）")
+    arm_list = _arm_list(arms)
+    syms: list[str] = []
+    per_symbol: dict[str, dict] = {}
+    cells_in: list[dict] = []
+    for idx, cell in enumerate(cells, 1):
+        if not isinstance(cell, dict):
+            raise ValueError(f"cells 的每一项必须是 {{underlying, etf_csv}}（收到 {cell!r}）")
+        sym = str(cell.get("underlying") or cell.get("symbol") or "").strip().upper()
+        if not re.match(r"^\d{6}\.[A-Z]{2}$", sym):
+            raise ValueError(f"标的格式应为 510050.SH（收到 {sym!r}）")
+        if sym in per_symbol:
+            raise ValueError(f"标的重复：{sym}（同一标的只跑一次，避免重复计数）")
+        if not cell.get("etf_csv"):
+            raise ValueError(f"{sym} 缺少 etf_csv")
+
+        def _prog(stage, done=0, total=0, arm="", _sym=sym, _idx=idx, _n=len(cells)):
+            if progress is not None:
+                progress({"stage": stage, "done": done, "total": total,
+                          "arm": (f"{_sym}·{arm}" if arm else _sym),
+                          "cell_index": _idx, "cell_total": _n})
+
+        per_symbol[sym] = run_replay(
+            etf_csv=cell["etf_csv"], opt_dirs=opt_dirs, contracts_csv=contracts_csv,
+            underlying=sym, initial=initial, arms=arms, tp=tp, force_dte=force_dte,
+            min_dte=min_dte, max_dte=max_dte, dte_basis=dte_basis,
+            min_premium_ratio=min_premium_ratio,
+            profile=(cell.get("profile") or profile),
+            profile_map=profile_map,
+            start=start, end=end, progress=_prog)
+        syms.append(sym)
+        rec = {"underlying": sym, "etf_csv": str(cell["etf_csv"])}
+        if cell.get("profile"):
+            rec["profile"] = str(cell.get("profile"))
+        cells_in.append(rec)
+
+    params_by_sym = {}
+    prof_by_sym = {}
+    for sym in syms:
+        # 逐格生效参数 = 共享层 + 该标的 profile 覆盖（apply_to 是唯一覆盖实现）
+        base = PaperParams(**per_symbol[sym]["input"]["params"])
+        prof = pp.profile_of(sym, base)
+        prof_by_sym[sym] = prof
+        eff = pp.apply_to(base, prof)
+        d = {f.name: getattr(eff, f.name) for f in dc_fields(eff)}
+        d.update({"profile": prof.name, "profile_label": prof.label,
+                  "signal": prof.signal,
+                  "accept_assignment": bool(prof.accept_assignment),
+                  "exit_arm": prof.exit_arm or ""})
+        params_by_sym[sym] = d
+    rows = [_cell_row(sym, arm, per_symbol[sym]["arms"][arm], params_by_sym[sym])
+            for sym in syms for arm in arm_list]
+    params = PaperParams(**per_symbol[syms[0]]["input"]["params"])
+    guards = list(MATRIX_GUARDS)
+    # profile 可以固定 exit_arm —— 此时请求的臂与实走的臂不同，必须逐格标出来，不静默
+    for cell in rows:
+        prof = prof_by_sym[cell["underlying"]]
+        cell["arm_effective"] = prof.exit_arm or cell["arm"]
+        cell["rules"] = pp.rules_for_profile(cell["arm"], prof)
+    mismatched = [c for c in rows if c["arm_effective"] != c["arm"]]
+    if mismatched:
+        pairs = "、".join(sorted({f"{c['underlying']} {c['arm']}→{c['arm_effective']}"
+                                  for c in mismatched}))
+        guards.append(f"profile 固定了 exit_arm：以下格请求的臂与实际不同（{pairs}），"
+                      "读数时按实走臂看，不能当作该臂的对照。")
+    if ARM_C in arm_list:
+        guards.append(f"臂 C 固定持有 {int(params.hold_n_days or HOLD_N_DEFAULT)} 个交易日"
+                      "（人工预注册值，非扫参；与 DTE 强平取较早者）")
+    sigs = {sym: json.dumps(params_by_sym[sym], sort_keys=True, ensure_ascii=False)
+            for sym in syms}
+    if len(set(sigs.values())) > 1:
+        guards.append("各格参数不同（标的 profile 绑定不同）：逐格读数前先核对每行生效参数，"
+                      "不能当作同一规则的对照。")
+    basis_used = params_by_sym[syms[0]].get("dte_basis")
+    if basis_used == "trading":
+        guards.append("DTE 口径 = 交易日（按周一至周五近似、不含法定节假日）：与 QMT 的自然日口径"
+                      "不同，不可与实盘数字直接对比。")
+    else:
+        guards.append(f"DTE 口径 = {basis_used}（自然日）：B1-A 的研究基准是交易日；"
+                      "本次只作机制验收，不作 B1-A 口径结论。")
+    return {
+        "ok": True,
+        "mode": "matrix",
+        "created": _now_iso(),
+        "input": {
+            "symbols": syms,
+            "cells": cells_in,
+            "opt_dirs": per_symbol[syms[0]]["input"]["opt_dirs"],
+            "contracts_csv": per_symbol[syms[0]]["input"]["contracts_csv"],
+            "initial": per_symbol[syms[0]]["input"]["initial"],
+            "arms": arms,
+            "start": start or "",
+            "end": end or "",
+            "params": per_symbol[syms[0]]["input"]["params"],
+            "params_by_symbol": params_by_sym,
+        },
+        "matrix": {"version": MATRIX_VERSION, "symbols": syms,
+                   "arms": arm_list, "cells": rows},
+        "per_symbol": per_symbol,
+        "guards": guards,
+        "markdown": _matrix_markdown(syms, per_symbol, rows, arm_list, params, initial,
+                                     params_by_sym, guards),
+    }
+
+
+def resolve_inputs(body: dict, *, root: str | Path | None = None,
+                   profile_map: dict | None = None) -> dict:
     """把页面提交的路径校验成 :func:`run_replay` 的 kwargs。
 
     只允许 ``data_root`` 之下的 CSV（页面下拉本来就只给这些），任何越界路径
     fail-closed 拒绝 —— 端点只读，但没必要给一个能读任意文件的入口。
+
+    ``profile_map``：默认绑定表（页面传入持久化 config 里的 ``profile_map``）。
+    请求体里的 ``profile_map`` 优先于它；两者都只接受本次回放的标的。
     """
     if not isinstance(body, dict):
         raise ValueError("请求体必须是对象")
@@ -1030,37 +1305,36 @@ def resolve_inputs(body: dict, *, root: str | Path | None = None) -> dict:
             raise ValueError(f"{what} 必须位于数据根目录 {base_r} 之下（收到 {rp}）")
         return rp
 
-    etf = _under(body.get("etf_csv"), "etf_csv")
+    raw_cells = body.get("underlyings")
+    is_matrix = raw_cells is not None and raw_cells != ""
+    etf = None if is_matrix else _under(body.get("etf_csv"), "etf_csv")
     contracts = _under(body.get("contracts_csv"), "contracts_csv")
     opts = body.get("opt_dirs") or []
     if isinstance(opts, str):
         opts = [x for x in opts.split(",") if x.strip()]
     if not isinstance(opts, (list, tuple)) or not opts:
         raise ValueError("opt_dirs 不能为空（至少选一个期权批次）")
-    out = {
-        "etf_csv": str(etf), "contracts_csv": str(contracts),
+    shared = {
+        "contracts_csv": str(contracts),
         "opt_dirs": [str(_under(x, "opt_dirs")) for x in opts],
-        "underlying": str(body.get("underlying") or DEFAULT_UNDERLYING).strip().upper(),
         "initial": body.get("initial", DEFAULT_INITIAL),
         "arms": str(body.get("arms") or "both").strip().lower(),
     }
-    if not re.match(r"^\d{6}\.[A-Z]{2}$", out["underlying"]):
-        raise ValueError(f"标的格式应为 510050.SH（收到 {out['underlying']!r}）")
     for k in ("start", "end"):
         v = body.get(k)
         if v not in (None, ""):
-            out[k] = str(v)
+            shared[k] = str(v)
     for k in ("tp", "force_dte", "min_dte", "max_dte"):
         v = body.get(k)
         if v not in (None, ""):
             try:
-                out[k] = float(v) if k == "tp" else int(v)
+                shared[k] = float(v) if k == "tp" else int(v)
             except (TypeError, ValueError):
                 raise ValueError(f"{k} 必须是数字（收到 {v!r}）")
     v = body.get("min_premium_ratio")
     if v not in (None, ""):
         try:
-            out["min_premium_ratio"] = float(v)
+            shared["min_premium_ratio"] = float(v)
         except (TypeError, ValueError):
             raise ValueError(f"min_premium_ratio 必须是数字（收到 {v!r}）")
     db = body.get("dte_basis")
@@ -1069,11 +1343,86 @@ def resolve_inputs(body: dict, *, root: str | Path | None = None) -> dict:
         if db not in DTE_BASES:
             raise ValueError(
                 f"dte_basis 只能是 {' / '.join(DTE_BASES)}（收到 {db!r}）")
-        out["dte_basis"] = db
+        shared["dte_basis"] = db
     pf = body.get("profile")
     if pf not in (None, ""):
         # 未知名 / 非法 profile 在入口 fail-closed（列出可选值），不静默回退默认
-        out["profile"] = pp.resolve(str(pf).strip()).name if str(pf).strip() != "default" else ""
+        shared["profile"] = pp.resolve(str(pf).strip()).name if str(pf).strip() != "default" else ""
+
+    # 标的 ↔ profile 绑定：请求体显式给的优先，其次用调用方传入的默认表
+    # （页面 → 持久化 config）。只绑本次回放的标的，拼错即 fail-closed ——
+    # 静默忽略一个绑错的 key，就等于「以为在跑 cd13、实际在跑默认」。
+    _pm_src = body.get("profile_map")
+    if _pm_src in (None, ""):
+        _pm_src = profile_map
+    _pmap: dict[str, str] = {}
+    if _pm_src not in (None, ""):
+        if not isinstance(_pm_src, dict):
+            raise ValueError(
+                f"profile_map 必须是 {{标的: profile 名}} 字典（收到 {type(_pm_src).__name__}）")
+        for _k, _v in _pm_src.items():
+            _ks, _vs = str(_k).strip().upper(), str(_v).strip()
+            if not _ks or not _vs or _vs == "default":
+                continue
+            _pmap[_ks] = pp.resolve(_vs).name
+
+    def _bind(known) -> None:
+        if not _pmap:
+            return
+        unknown = sorted(set(_pmap) - set(known))
+        if unknown:
+            raise ValueError(
+                f"profile_map 含本次未回放的标的 {unknown}（本次：{sorted(known)}）")
+        shared["profile_map"] = dict(_pmap)
+
+    if is_matrix:
+        # 矩阵模式：underlyings = [{symbol, etf_csv}, ...]（也可传 {symbol: etf_csv}）
+        if isinstance(raw_cells, dict):
+            pairs = [{"symbol": k, "etf_csv": v} for k, v in raw_cells.items()]
+        elif isinstance(raw_cells, (list, tuple)):
+            pairs = list(raw_cells)
+        else:
+            raise ValueError("underlyings 必须是 [{symbol, etf_csv}] 列表")
+        if not pairs:
+            raise ValueError("underlyings 不能为空（至少选一个标的）")
+        if len(pairs) > MAX_MATRIX_SYMBOLS:
+            raise ValueError(f"一次矩阵最多 {MAX_MATRIX_SYMBOLS} 个标的（收到 {len(pairs)}）")
+        cells, syms = [], []
+        for item in pairs:
+            if not isinstance(item, dict):
+                raise ValueError(f"underlyings 的每一项必须是 {{symbol, etf_csv}}（收到 {item!r}）")
+            sym = str(item.get("symbol") or item.get("underlying") or "").strip().upper()
+            if not re.match(r"^\d{6}\.[A-Z]{2}$", sym):
+                raise ValueError(f"标的格式应为 510050.SH（收到 {sym!r}）")
+            if sym in syms:
+                raise ValueError(f"标的重复：{sym}（同一标的只跑一次，避免重复计数）")
+            rec = {"underlying": sym,
+                   "etf_csv": str(_under(item.get("etf_csv"), f"etf_csv（{sym}）"))}
+            if item.get("profile"):
+                rec["profile"] = str(item.get("profile"))
+            cells.append(rec)
+            syms.append(sym)
+        if len(cells) == 1:
+            # 只选了一个标的 = 旧单标的回放（行为与页面上线前一致；矩阵只用于 ≥2 格）
+            only = cells[0]
+            _bind([only["underlying"]])
+            out = {"etf_csv": only["etf_csv"], "underlying": only["underlying"]}
+            out.update(shared)
+            if only.get("profile"):
+                out["profile"] = only["profile"]
+            return out
+        _bind(syms)
+        shared["cells"] = cells
+        return shared
+
+    out = {
+        "etf_csv": str(etf),
+        "underlying": str(body.get("underlying") or DEFAULT_UNDERLYING).strip().upper(),
+    }
+    if not re.match(r"^\d{6}\.[A-Z]{2}$", out["underlying"]):
+        raise ValueError(f"标的格式应为 510050.SH（收到 {out['underlying']!r}）")
+    _bind([out["underlying"]])
+    out.update(shared)
     return out
 
 
@@ -1114,10 +1463,16 @@ def list_results() -> list[dict]:
                 d = json.load(f)
             w = d.get("data_window") or {}
             arms = d.get("arms") or {}
+            mx = d.get("matrix") or {}
+            syms = mx.get("symbols") or []
             out.append({
                 "run_id": d.get("run_id") or p.stem,
                 "created": d.get("created") or "",
-                "underlying": (d.get("input") or {}).get("underlying"),
+                "mode": d.get("mode") or "single",
+                "symbols": syms,
+                "cells": len(mx.get("cells") or []),
+                "underlying": ((d.get("input") or {}).get("underlying")
+                               or ("、".join(syms) if syms else None)),
                 "window": f"{w.get('overlap_first', '')} ~ {w.get('overlap_last', '')}",
                 "arms": {k: {"equity": v.get("equity"), "return_pct": v.get("return_pct"),
                              "closes": v.get("closes")} for k, v in arms.items()},
@@ -1159,11 +1514,24 @@ def start_job(**kw) -> dict:
         _JOB.clear()
         _JOB.update({"running": True, "stage": "queued", "started": _now_iso(),
                      "started_mono": time.monotonic(), "done": 0, "total": 0,
-                     "arm": "", "error": "", "run_id": "", "elapsed_s": 0.0})
+                     "arm": "", "error": "", "run_id": "", "elapsed_s": 0.0,
+                     "cell_index": 0, "cell_total": 0})
     t = threading.Thread(target=_run_job, kwargs=kw, daemon=True,
                          name="ashare-replay")
     t.start()
     return job_state()
+
+
+def _job_summary(payload: dict) -> dict:
+    """作业摘要：矩阵按（标的·臂）逐格列，单标的按臂列 —— 均不跨格汇总。"""
+    if payload.get("mode") == "matrix":
+        return {f"{c['underlying']}·{c['arm']}": {
+            "equity": c["equity"], "return_pct": c["return_pct"],
+            "closes": c["closes"], "wins": c["wins"]}
+            for c in ((payload.get("matrix") or {}).get("cells") or [])}
+    return {k: {"equity": v["equity"], "return_pct": v["return_pct"],
+                "closes": v["closes"], "wins": v["wins"]}
+            for k, v in (payload.get("arms") or {}).items()}
 
 
 def _run_job(**kw) -> None:
@@ -1173,18 +1541,23 @@ def _run_job(**kw) -> None:
                          "done": int(ev.get("done") or 0),
                          "total": int(ev.get("total") or 0),
                          "arm": ev.get("arm") or "",
+                         "cell_index": int(ev.get("cell_index") or 0),
+                         "cell_total": int(ev.get("cell_total") or 0),
                          "elapsed_s": round(time.monotonic() - _JOB.get("started_mono", 0), 1)})
 
     started = time.monotonic()
     try:
-        payload = run_replay(progress=_progress, **kw)
+        if kw.get("cells"):
+            payload = run_matrix(progress=_progress, **kw)
+        else:
+            payload = run_replay(progress=_progress, **kw)
         rid = save_result(payload)
         with _JOB_LOCK:
             _JOB.update({"running": False, "stage": "done", "run_id": rid,
                          "elapsed_s": round(time.monotonic() - started, 1),
-                         "summary": {k: {"equity": v["equity"], "return_pct": v["return_pct"],
-                                         "closes": v["closes"], "wins": v["wins"]}
-                                     for k, v in (payload.get("arms") or {}).items()}})
+                         "mode": payload.get("mode") or "single",
+                         "cells": len((payload.get("matrix") or {}).get("cells") or []),
+                         "summary": _job_summary(payload)})
         print(f"{LOG_PREFIX} 回放完成 {rid}（{_JOB['elapsed_s']}s）", file=sys.stderr, flush=True)
     except Exception as e:  # noqa: BLE001 — 失败必须可见，不静默
         with _JOB_LOCK:
@@ -1222,6 +1595,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--profile", default="",
                     help="标的 profile 名（留空 = 默认；可选：" +
                          " / ".join(pp.PROFILES) + "）")
+    ap.add_argument("--profiles", default="",
+                    help="按标的绑定 profile，如 510050.SH=rent_low_vol,588000.SH=high_vol_cd13"
+                         "（与页面「标的 profile 绑定」同语义）")
     ap.add_argument("--start", default="", help="YYYY-MM-DD（含）")
     ap.add_argument("--end", default="", help="YYYY-MM-DD（含）")
     ap.add_argument("--out", default="", help="写 markdown 到该路径（默认打印）")
@@ -1230,6 +1606,15 @@ def main(argv: list[str] | None = None) -> int:
     a = ap.parse_args(argv)
 
     dirs = [d for d in (a.opt_dirs or "").split(",") if d.strip()] or [a.opt_dir]
+    pmap: dict[str, str] = {}
+    for item in (a.profiles or "").split(","):
+        if not item.strip():
+            continue
+        if "=" not in item:
+            print(f"[replay] --profiles 每项应为 标的=profile（收到 {item!r}）", file=sys.stderr)
+            return 2
+        k, v = item.split("=", 1)
+        pmap[k.strip().upper()] = v.strip()
     try:
         payload = run_replay(
             etf_csv=a.etf_csv, opt_dirs=dirs, contracts_csv=a.contracts,
@@ -1238,6 +1623,7 @@ def main(argv: list[str] | None = None) -> int:
             dte_basis=a.dte_basis,
             min_premium_ratio=a.prem,
             profile=a.profile or None,
+            profile_map=pmap or None,
             start=a.start or None, end=a.end or None,
             progress=_cli_progress)
     except ValueError as e:
@@ -1264,5 +1650,6 @@ __all__ = [
     "ARMS_ALL", "DEFAULT_INITIAL", "DEFAULT_UNDERLYING", "KEEP_RESULTS",
     "data_root", "job_state", "list_datasets", "list_results", "load_contracts",
     "load_etf", "load_option_closes", "load_result", "main", "paper_dir",
-    "resolve_inputs", "results_dir", "run", "run_replay", "save_result", "start_job",
+    "resolve_inputs", "results_dir", "run", "run_matrix", "run_replay", "save_result",
+    "start_job",
 ]

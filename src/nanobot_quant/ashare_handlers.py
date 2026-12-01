@@ -561,7 +561,12 @@ def register_ashare_routes(app, gatekeeper) -> None:
         except Exception:  # noqa: BLE001
             return JSONResponse({"ok": False, "error": "无效的 JSON"}, status_code=400)
         try:
-            kw = prp.resolve_inputs(body or {})
+            # 标的 ↔ profile 绑定以持久化配置为默认值：页面顶部显示的「生效值」
+            # 与回放实际用的规则必须同源，否则会出现「页面写 588000=high_vol_cd13、
+            # 回放却跑 default」的静默分叉（2026-12-01 实测）。
+            cfg = await asyncio.to_thread(pr.load_config)
+            default_pm = ((cfg or {}).get("params") or {}).get("profile_map") or {}
+            kw = prp.resolve_inputs(body or {}, profile_map=default_pm)
             st = prp.start_job(**kw)
         except ValueError as e:
             return JSONResponse({"ok": False, "error": str(e)}, status_code=400)

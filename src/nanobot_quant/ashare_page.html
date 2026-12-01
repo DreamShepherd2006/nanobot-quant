@@ -126,7 +126,7 @@
     <div class="row" style="margin-top:10px">
       <div class="fld">ETF 批次<select id="rp-etf"></select></div>
       <div class="fld">合约清单<select id="rp-contracts"></select></div>
-      <div class="fld">标的<select id="rp-symbol"></select></div>
+      <div class="fld" style="min-width:360px">标的（可多选 → 逐格独立的评估矩阵）<div id="rp-syms" class="hint" style="display:flex;flex-wrap:wrap;gap:10px;margin-top:4px"></div></div>
     </div>
     <div style="margin-top:8px">
       <div class="hint">期权批次（可多选：基线 + 每日增量各一个 run，全选才覆盖到最新交易日）</div>
@@ -812,17 +812,29 @@ function rpCurRun() {
 
 function rpFillSymbols() {
   const run = rpCurRun();
-  const sel = $('rp-symbol');
-  const prev = sel.value;
-  sel.innerHTML = '';
-  ((run && run.files) || []).forEach(f => {
-    const o = document.createElement('option');
-    o.value = f.symbol;
-    o.textContent = f.symbol + '（' + String(f.first).slice(0, 8) + '~' + String(f.last).slice(0, 8) + '）';
-    sel.appendChild(o);
+  const box = $('rp-syms');
+  if (!box) return;
+  const prev = Array.from(box.querySelectorAll('input')).filter(c => c.checked).map(c => c.value);
+  box.innerHTML = '';
+  const files = (run && run.files) || [];
+  files.forEach((f, i) => {
+    const lab = document.createElement('label');
+    lab.style.cssText = 'display:inline-flex;align-items:center;gap:4px;white-space:nowrap';
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.className = 'rp-sym';
+    cb.value = f.symbol;
+    cb.checked = prev.length ? prev.indexOf(f.symbol) >= 0 : i === 0;
+    lab.appendChild(cb);
+    const sp = document.createElement('span');
+    sp.textContent = f.symbol + '（' + String(f.first).slice(0, 8) + '~' + String(f.last).slice(0, 8) + '）';
+    lab.appendChild(sp);
+    box.appendChild(lab);
   });
-  if (prev && Array.from(sel.options).some(o => o.value === prev)) sel.value = prev;
-  const f = ((run && run.files) || [])[0];
+  // 换批次后旧标的可能不存在 ⇒ 至少保留一个勾选，避免矩阵/回放无标的可跑
+  const all = Array.from(box.querySelectorAll('input'));
+  if (all.length && !all.some(c => c.checked)) all[0].checked = true;
+  const f = files[0];
   if (f) {
     $('rp-start').placeholder = f.first.slice(0, 4) + '-' + f.first.slice(4, 6) + '-' + f.first.slice(6, 8);
     $('rp-end').placeholder = f.last.slice(0, 4) + '-' + f.last.slice(4, 6) + '-' + f.last.slice(6, 8);
@@ -832,9 +844,13 @@ function rpFillSymbols() {
 async function startReplay() {
   const run = rpCurRun();
   if (!run) return rpMsg('<span class="bad">没有可用的 ETF 批次</span>');
-  const sym = $('rp-symbol').value;
-  const f = (run.files || []).find(x => x.symbol === sym);
-  if (!f) return rpMsg('<span class="bad">请选择标的</span>');
+  const syms = Array.from(document.querySelectorAll('#rp-syms input:checked')).map(c => c.value);
+  if (!syms.length) return rpMsg('<span class="bad">至少选一个标的</span>');
+  const underlyings = syms.map(sym => {
+    const f = (run.files || []).find(x => x.symbol === sym);
+    return f ? { symbol: sym, etf_csv: run.path + '/' + f.file } : null;
+  });
+  if (underlyings.some(x => !x)) return rpMsg('<span class="bad">标的文件缺失，请刷新数据集</span>');
   const ds = rpS.ds || {};
   const opts = Array.from(document.querySelectorAll('.rp-opt')).filter(c => c.checked)
     .map(c => { const r = (ds.opt_runs || []).find(x => x.name === c.value); return r ? r.path : ''; })
@@ -843,10 +859,9 @@ async function startReplay() {
   const cr = (ds.contracts || []).find(c => c.name === $('rp-contracts').value);
   if (!cr) return rpMsg('<span class="bad">请选择合约清单</span>');
   const body = {
-    etf_csv: run.path + '/' + f.file,
+    underlyings: underlyings,
     opt_dirs: opts,
     contracts_csv: cr.path,
-    underlying: sym,
     initial: Number($('rp-initial').value),
     arms: $('rp-arms').value,
     dte_basis: $('rp-dte-basis').value || '',
@@ -855,7 +870,10 @@ async function startReplay() {
     start: $('rp-start').value || '',
     end: $('rp-end').value || '',
   };
-  rpMsg('提交中…');
+  const armCnt = { both: 2, abc: 3, a: 1, b: 1, c: 1 }[body.arms] || 2;
+  rpMsg(syms.length > 1
+    ? '提交中… 矩阵模式：' + syms.length + ' 标的 × ' + armCnt + ' 臂 = ' + (syms.length * armCnt) + ' 格'
+    : '提交中…');
   try {
     await api('/config/ashare/paper/replay/start', body);
     rpMsg('<span class="ok">已启动，跑完自动显示</span>');
@@ -896,9 +914,54 @@ function rpFillsTable(fills, limit) {
   return h + '</tbody></table>';
 }
 
-function renderReplayResult(p) {
-  rpS.md = p.markdown || '';
-  rpS.shown = p.run_id || rpS.shown;
+function rpNumOrDash(v, d) {
+  if (v === null || v === undefined || v === '') return '—';
+  const n = Number(v);
+  return Number.isFinite(n) ? n.toFixed(d === undefined ? 2 : d) : '—';
+}
+
+function renderMatrixResult(p) {
+  const mx = p.matrix || {};
+  const inp = p.input || {};
+  const cells = mx.cells || [];
+  let h = '<div class="hint">' + String(p.created || '').replace('T', ' ').slice(0, 19)
+    + ' · 矩阵 ' + (mx.symbols || []).length + ' 标的 × ' + (mx.arms || []).length + ' 臂 = '
+    + cells.length + ' 格 · 初始资金 ' + rpMoney(inp.initial) + '（每格独立起步）</div>';
+  if ((p.guards || []).length) {
+    h += '<div class="hint warn" style="margin-top:4px">逐格独立（不可相加 / 平均 / 合并）'
+      + p.guards.map(g => '<br>· ' + g).join('') + '</div>';
+  }
+  h += '<table><thead><tr><th class="l">标的</th><th class="l">臂</th><th>净值</th><th>收益率</th>'
+    + '<th>已实现</th><th>未实现</th><th>成交</th><th>平仓</th><th>胜率</th>'
+    + '<th>可成交日</th><th>空仓率</th><th>一致性</th></tr></thead><tbody>';
+  cells.forEach(c => {
+    const armTxt = c.arm + ' · ' + (c.label || '')
+      + (c.arm_effective && c.arm_effective !== c.arm ? '（实走 ' + c.arm_effective + '）' : '');
+    h += '<tr><td class="l">' + c.underlying + '</td><td class="l">' + armTxt
+      + '</td><td>' + rpMoney(c.equity) + '</td><td>' + rpPct(c.return_pct) + '</td><td>'
+      + rpMoney(c.realized) + '</td><td>' + rpMoney(c.unrealized) + '</td><td>' + c.fills
+      + '</td><td>' + c.closes + '</td><td>' + rpNumOrDash(c.win_rate, 1) + '%</td><td>'
+      + rpNumOrDash(c.eligible_days, 0) + '</td><td>'
+      + (c.idle_rate_eligible_pct === null || c.idle_rate_eligible_pct === undefined
+        ? '—' : rpNumOrDash(c.idle_rate_eligible_pct, 2) + '%')
+      + '</td><td>' + (c.consistency_ok ? '✅' : '❌') + '</td></tr>';
+  });
+  h += '</tbody></table>';
+  h += '<div class="hint" style="margin-top:4px">格与格之间不可相加 / 平均 / 合并；'
+    + '样本量看「可成交日 / 成交·平仓」，未达门槛只读方向。下方每标的折叠区是完整明细。</div>';
+  Object.keys(p.per_symbol || {}).forEach(sym => {
+    h += '<details style="margin-top:10px"><summary class="hint" style="cursor:pointer">'
+      + sym + ' 明细（各臂成交 / 循环效率）</summary><div data-sym="' + sym + '"></div></details>';
+  });
+  const box = $('rp-result');
+  box.innerHTML = h;
+  Object.keys(p.per_symbol || {}).forEach(sym => {
+    const holder = box.querySelector('div[data-sym="' + sym + '"]');
+    if (holder) holder.innerHTML = renderSingleBlock(p.per_symbol[sym]);
+  });
+}
+
+function renderSingleBlock(p) {
   const w = p.data_window || {};
   const inp = p.input || {};
   let h = '<div class="hint">' + String(p.created || '').replace('T', ' ').slice(0, 19)
@@ -947,7 +1010,17 @@ function renderReplayResult(p) {
     }
     h += rpFillsTable(a.fills_detail, 20);
   });
-  $('rp-result').innerHTML = h;
+  return h;
+}
+
+function renderReplayResult(p) {
+  rpS.md = p.markdown || '';
+  rpS.shown = p.run_id || rpS.shown;
+  if (p.mode === 'matrix') {
+    renderMatrixResult(p);
+    return;
+  }
+  $('rp-result').innerHTML = renderSingleBlock(p);
 }
 
 async function loadReplayResult(rid) {
@@ -967,9 +1040,13 @@ function rpFillHistory(list, preferId) {
   (list || []).forEach(r => {
     const o = document.createElement('option');
     const arms = r.arms || {};
+    const armKeys = Object.keys(arms);
+    const armTxt = armKeys.length
+      ? armKeys.map(k => k + ' ' + rpPct(arms[k].return_pct)).join(' / ')
+      : ('矩阵 ' + (r.cells || 0) + ' 格');
     o.value = r.run_id;
     o.textContent = String(r.created || '').replace('T', ' ').slice(0, 19) + ' · ' + (r.underlying || '')
-      + ' · ' + Object.keys(arms).map(k => k + ' ' + rpPct(arms[k].return_pct)).join(' / ');
+      + ' · ' + armTxt;
     sel.appendChild(o);
   });
   // 优先保用户当前选择；无选择（首次进入/该 id 已滚出最近 10 次）时选中当前 run，
@@ -987,6 +1064,7 @@ async function pollReplay() {
     if (j.running) {
       const pct = j.total ? Math.floor(j.done * 100 / j.total) : 0;
       pg.innerHTML = '⏳ ' + (j.stage || '') + (j.arm ? ' · 臂 ' + j.arm : '')
+        + (j.cell_total ? ' · 格 ' + (j.cell_index || 0) + '/' + j.cell_total : '')
         + ' · ' + (j.done || 0) + '/' + (j.total || 0) + '（' + pct + '%）· ' + (j.elapsed_s || 0) + 's';
       return;
     }
@@ -1006,7 +1084,6 @@ async function pollReplay() {
 on('rp-go', 'click', startReplay);
 on('rp-ds-refresh', 'click', () => loadReplayDs(true));
 on('rp-etf', 'change', rpFillSymbols);
-on('rp-symbol', 'change', rpFillSymbols);
 on('rp-history', 'change', () => {
   const rid = $('rp-history').value;
   if (rid) loadReplayResult(rid);

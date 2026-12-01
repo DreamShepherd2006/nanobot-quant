@@ -262,7 +262,7 @@ def test_page_has_replay_block():
     from pathlib import Path
     html = (Path(__file__).resolve().parents[1] / "src" / "nanobot_quant" /
             "ashare_page.html").read_text(encoding="utf-8")
-    for marker in ("rp-wrap", "rp-etf", "rp-opts", "rp-contracts", "rp-symbol",
+    for marker in ("rp-wrap", "rp-etf", "rp-opts", "rp-contracts", "rp-syms",
                    "rp-start", "rp-end", "rp-initial", "rp-arms", "rp-go",
                    "rp-progress", "rp-result", "rp-history", "rp-copy"):
         assert marker in html, marker
