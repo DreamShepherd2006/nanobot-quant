@@ -160,6 +160,8 @@ def build_candidates(rows: list[dict], spot: float, today: Optional[date] = None
             "strike": strike,
             "expiry": exp,
             "dte": dte,
+            "dte_calendar": c.get("dte_calendar"),
+            "dte_trading": c.get("dte_trading"),
             "bid": bid,
             "mult": m,
             "iv": iv,
@@ -192,5 +194,6 @@ def build_candidates(rows: list[dict], spot: float, today: Optional[date] = None
             "fee_basis": p.fee_basis, "fee_round_trip": p.fee_round_trip,
             "tick_cost": TICK_COST_YUAN, "mult": p.mult,
             "iv_pct_basis": "atm_put", "otm_basis": "spot", "iv_src": iv_src,
+            "dte_basis": p.dte_basis,
         },
     }

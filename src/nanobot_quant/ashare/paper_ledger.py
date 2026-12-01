@@ -99,6 +99,9 @@ class ShortPut:
     entry_fee: float = 0.0
     mark_px: float = 0.0              # 当前 mark（用于浮盈亏与净值）
     reason: str = ""
+    # 开仓时的两套 DTE 快照（P1.2）：0 = 旧状态/未提供，不得当成真实剩余天数
+    dte_calendar: int = 0
+    dte_trading: int = 0
 
     @property
     def collateral(self) -> float:
@@ -132,6 +135,8 @@ class ShortPut:
             "unrealized": _round2(self.unrealized()),
             "entry_fee": _round2(self.entry_fee),
             "reason": self.reason,
+            "dte_calendar": int(self.dte_calendar),
+            "dte_trading": int(self.dte_trading),
         }
 
 
@@ -219,7 +224,8 @@ class PaperLedger:
     def sell_open(self, *, code: str, underlying: str, strike: float, expiry: str,
                   qty: int, bar_close: float = 0.0, ts: str, reason: str = "",
                   px: float | None = None, mult: int | None = None,
-                  mult_source: str = "") -> dict:
+                  mult_source: str = "", dte_calendar: int | None = None,
+                  dte_trading: int | None = None) -> dict:
         """卖出开仓。返回 ``{"ok": True, "fill": {...}}`` 或 ``{"ok": False, "reason": ...}``。
 
         fail-closed 判据（任一不满足即拒绝，不打折、不近似）：
@@ -230,6 +236,9 @@ class PaperLedger:
 
         ``mult`` 为逐合约乘数（OptUnit）；不传则按 ``mult_by_code`` → ``mult``
         回退，且 ``mult_source`` 会如实记下来源（不得静默按 10,000 算 510500）。
+
+        ``dte_calendar`` / ``dte_trading`` 是开仓时的两套 DTE 快照（P1.2 双记）；
+        不传则记 0 —— 0 表示「未提供」，不得当成真实剩余天数解读。
         """
         if code in self.shorts:
             return {"ok": False, "reason": f"合约已有持仓，不可重复开仓（{code}）"}
@@ -259,6 +268,7 @@ class PaperLedger:
             code=code, underlying=underlying, strike=float(strike),
             expiry=str(expiry), qty=int(qty), entry_px=px, entry_ts=ts,
             mult=m, mult_source=src, entry_fee=fee, mark_px=px, reason=reason,
+            dte_calendar=int(dte_calendar or 0), dte_trading=int(dte_trading or 0),
         )
         fill = {
             "ts": ts, "action": "sell_open", "code": code, "underlying": underlying,
@@ -266,16 +276,21 @@ class PaperLedger:
             "px": round(px, 6), "premium": _round2(premium), "fee": _round2(fee),
             "cash_delta": _round2(premium - fee), "reason": reason,
             "mult": m, "mult_source": src,
+            "dte_calendar": int(dte_calendar or 0), "dte_trading": int(dte_trading or 0),
             "fee_open": round(float(self.fee_open), 4), "fee_basis": self.fee_basis,
         }
         self.fills.append(fill)
         return {"ok": True, "fill": fill}
 
     def buy_close(self, *, code: str, bar_close: float = 0.0, ts: str,
-                  reason: str = "", px: float | None = None) -> dict:
+                  reason: str = "", px: float | None = None,
+                  dte_calendar: int | None = None,
+                  dte_trading: int | None = None) -> dict:
         """买入平仓。合约不存在则拒绝（fail-closed，不做空、不猜）。
 
         ``px`` 给了真实买一价就直接用（吃 ask），否则 bar 收盘 + 1 tick。
+        ``dte_calendar`` / ``dte_trading`` 是出场时点的双记快照，不传则不写键
+        （旧记录保持原样，不做回填）。
         """
         sp = self.shorts.get(code)
         if sp is None:
@@ -297,6 +312,10 @@ class PaperLedger:
             "mult": int(sp.mult), "mult_source": sp.mult_source,
             "fee_close": round(float(self.fee_close), 4), "fee_basis": self.fee_basis,
         }
+        if dte_calendar is not None:
+            fill["dte_exit_calendar"] = int(dte_calendar)
+        if dte_trading is not None:
+            fill["dte_exit_trading"] = int(dte_trading)
         self.fills.append(fill)
         return {"ok": True, "fill": fill}
 
@@ -640,6 +659,8 @@ class PaperLedger:
                     entry_fee=float(row.get("entry_fee") or 0.0),
                     mark_px=float(row.get("mark_px") or 0.0),
                     reason=str(row.get("reason") or ""),
+                    dte_calendar=int(row.get("dte_calendar") or 0),
+                    dte_trading=int(row.get("dte_trading") or 0),
                 )
             except (KeyError, TypeError, ValueError):
                 continue

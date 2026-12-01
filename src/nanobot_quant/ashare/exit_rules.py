@@ -29,8 +29,13 @@
 
 语义一致性
 ----------
-- 剩余天数一律 :func:`days_to_expiry`（自然日），与 QMT 脚本 ``_dte`` 同口径；
+- 剩余天数默认 :func:`days_to_expiry`（自然日），与 QMT 脚本 ``_dte`` 同口径；
   ``dte_force`` 是时间维度的结构性退出，**不是止损**（用户 2026-11-22 口径）。
+- ``PaperParams.dte_basis``（P1.2，2026-11-30）选 ``calendar`` / ``trading``：
+  ``calendar`` 是默认、复现 QMT 与既有全部结果，**零行为变化**；``trading`` 是
+  模型 B 研究基准（B1 规格冻结的是交易日口径）。``trading`` 用工作日（周一至
+  周五）计数，**不认法定节假日 ⇒ 是近似值**，报表与页面标注「近似」。两套口径
+  都由 :func:`dte_pair` 同时算出并双记进台账，供日后核对「另一口径哪天平」。
 - ``hold_n`` 与 ``horizon_exit`` 是同一个语义的两种用法（前者按持仓计数判定、
   后者给出结算日）：都是从入场日起数第 N 个**交易日**。两者共用
   :func:`entry_index` 找入场日，避免「回放数一天、记录器数一天」的分叉。
@@ -39,8 +44,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Callable, Sequence
+
+# DTE 口径枚举（P1.2）：calendar = 自然日（默认，零行为变化）、trading = 工作日近似
+DTE_BASES = ("calendar", "trading")
 
 if TYPE_CHECKING:                     # 只为类型提示，运行期不 import（避免循环依赖）
     from .paper_strategy import PaperParams
@@ -61,6 +69,44 @@ def days_to_expiry(expiry: str | date, today: date) -> int:
         s = str(expiry).strip()
         d = datetime.strptime(s, "%Y%m%d").date()
     return (d - today).days
+
+
+def trading_days_to_expiry(expiry: str | date, today: date) -> int:
+    """剩余**交易日**（周一至周五计数，不认法定节假日 ⇒ 近似值）。
+
+    口径：从 ``today`` 的次日数起、含 ``expiry`` 当天。已到期（自然日 ≤0）
+    时直接返回自然日差值，保证「已到期」判定与 :func:`days_to_expiry` 同号。
+
+    用途：模型 B 的 B1 规格冻结的是 ``dte_trading``（入场 [6,35]、强平 ≤5）；
+    QMT 脚本与实时账本仍用自然日 ⇒ 两者**并不同源**，不得互相声称已对齐。
+    """
+    n = days_to_expiry(expiry, today)
+    if n <= 0:
+        return n
+    cur = today
+    cnt = 0
+    for _ in range(n):
+        cur = cur + timedelta(days=1)
+        if cur.weekday() < 5:
+            cnt += 1
+    return cnt
+
+
+def dte_pair(expiry: str | date, today: date) -> tuple[int, int]:
+    """返回 ``(自然日, 交易日)`` —— 台账双记与报表核对的单一入口。"""
+    return days_to_expiry(expiry, today), trading_days_to_expiry(expiry, today)
+
+
+def dte_basis_of(params: Any) -> str:
+    """读生效的 DTE 口径；缺失/非法一律回退 ``calendar``（零行为变化）。"""
+    v = str(getattr(params, "dte_basis", "calendar") or "calendar").strip().lower()
+    return v if v in DTE_BASES else "calendar"
+
+
+def dte_by_basis(expiry: str | date, today: date, basis: str = "calendar") -> int:
+    """按指定口径取 DTE（未知口径按 calendar，调用方应先用 :func:`dte_basis_of`）。"""
+    cal, trd = dte_pair(expiry, today)
+    return trd if basis == "trading" else cal
 
 
 # ── 上下文 ────────────────────────────────────────────────
@@ -114,14 +160,23 @@ def rule_tp_pct(ctx: ExitContext) -> tuple[bool, str]:
 
 
 def rule_dte_force(ctx: ExitContext) -> tuple[bool, str]:
-    """DTE ≤ ``force_close_dte`` 一律强平（宁少赚不接货）。"""
+    """DTE ≤ ``force_close_dte`` 一律强平（宁少赚不接货）。
+
+    口径跟随 ``params.dte_basis``（calendar 默认 / trading 研究基准）；两套数值
+    都算出来写进理由串，避免日后对账时分不清按哪套规则平的仓。
+    """
     p = ctx.params
     try:
-        dte = days_to_expiry(str(ctx.expiry or ""), ctx.today)
+        cal, trd = dte_pair(str(ctx.expiry or ""), ctx.today)
     except ValueError:
         return False, ""
-    if dte <= p.force_close_dte:
-        return True, f"dte_force: 剩余 {dte} 天 ≤ {p.force_close_dte}"
+    if dte_basis_of(p) == "trading":
+        if trd <= p.force_close_dte:
+            return True, (f"dte_force: 剩余 {trd} 个交易日 ≤ {p.force_close_dte}"
+                          f"（日历 {cal} 天）")
+        return False, ""
+    if cal <= p.force_close_dte:
+        return True, f"dte_force: 剩余 {cal} 天 ≤ {p.force_close_dte}"
     return False, ""
 
 
@@ -306,8 +361,12 @@ __all__ = [
     "ExitContext",
     "ExitFn",
     "ExitRuleUnavailable",
+    "DTE_BASES",
     "apply_exit_rules",
     "days_to_expiry",
+    "dte_basis_of",
+    "dte_by_basis",
+    "dte_pair",
     "entry_index",
     "horizon_exit",
     "rule_dte_force",
@@ -318,4 +377,5 @@ __all__ = [
     "rule_tp_pct",
     "rules_for_arm",
     "trading_days_held",
+    "trading_days_to_expiry",
 ]

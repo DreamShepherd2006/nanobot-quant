@@ -28,9 +28,13 @@ from dataclasses import dataclass
 from datetime import date
 
 from .exit_rules import (
+    DTE_BASES,
     ExitContext,
     apply_exit_rules,
     days_to_expiry,          # noqa: F401  re-export：保持历史导入路径可用
+    dte_basis_of,
+    dte_by_basis,
+    dte_pair,
     rules_for_arm,
 )
 from .paper_ledger import (
@@ -54,6 +58,7 @@ class PaperParams:
     # 选档
     min_dte: int = 6                 # 开仓最短剩余天数（force_close_dte 之上一档才有意义）
     max_dte: int = 35                # 最长剩余天数（更远期流动性差、占用资金久）
+    dte_basis: str = "calendar"      # DTE 口径：calendar（默认，零行为变化）/ trading（工作日近似，B1 研究基准）
     min_distance_pct: float = 5.0    # 虚值硬过滤：strike <= spot × (1 − 5%)
     band_pct: float = 12.0           # 候选扫描带（spot ± 12%，与盘口采集口径一致）
     # 张数
@@ -93,6 +98,9 @@ class PaperParams:
             )
         if int(self.hold_n_days or 0) < 0:
             raise ValueError(f"hold_n_days={self.hold_n_days} 非法，须 >= 0（0 = 关）")
+        if str(self.dte_basis) not in DTE_BASES:
+            raise ValueError(
+                f"未知 dte_basis={self.dte_basis!r}，可选：" + " / ".join(DTE_BASES))
 
 
 # ``days_to_expiry`` 的唯一实现在 exit_rules（上面 import + re-export）：
@@ -123,8 +131,9 @@ def rank_puts(chain: list[dict], spot: float, today: date,
     工作台与模拟账本共用同一份，避免「页面看到的候选 ≠ 账本会买的」。
 
     ``chain`` 元素需含：``code`` / ``underlying`` / ``strike`` / ``expiry`` /
-    ``bid``（缺失或非正会被跳过）。函数不修改入参，返回项带 ``dte`` /
-    ``net_premium`` / ``net_yield_pct``。
+    ``bid``（缺失或非正会被跳过）。函数不修改入参，返回项带 ``dte``（生效口径）/
+    ``dte_calendar`` / ``dte_trading`` / ``dte_basis`` / ``net_premium`` /
+    ``net_yield_pct`` —— 两套 DTE 都带出来，方便台账双记与事后核对。
     """
     p = params or PaperParams()
     if not chain or not spot or spot <= 0:
@@ -143,9 +152,11 @@ def rank_puts(chain: list[dict], spot: float, today: date,
         if not code or strike <= 0 or bid <= 0 or not expiry:
             continue
         try:
-            dte = days_to_expiry(expiry, today)
+            dte_cal, dte_trd = dte_pair(expiry, today)
         except ValueError:
             continue
+        basis = dte_basis_of(p)
+        dte = dte_trd if basis == "trading" else dte_cal
         if dte < p.min_dte or dte > p.max_dte:
             continue
         if strike > floor_strike:          # 距离不够（太靠近平价）→ 跳过
@@ -163,7 +174,8 @@ def rank_puts(chain: list[dict], spot: float, today: date,
         if np_ <= 0:                       # 扣费后不赚钱的合约一律排除（fail-closed）
             continue
         y = net_yield_pct(strike, bid, c_mult, fee_rt)
-        out.append((y, i, dict(c, dte=dte, mult=c_mult, fee_round_trip=fee_rt,
+        out.append((y, i, dict(c, dte=dte, dte_calendar=dte_cal, dte_trading=dte_trd,
+                               dte_basis=basis, mult=c_mult, fee_round_trip=fee_rt,
                                net_premium=round(np_, 2),
                                net_yield_pct=round(y, 4))))
     # 降序、稳定：同分保持入参顺序 —— 与旧 pick_put 的「首个最大值」语义逐位一致
