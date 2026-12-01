@@ -86,11 +86,11 @@ RUN ONCHAINOS_VERSION="v4.3.1" \
     && echo "✅ onchainos ${ONCHAINOS_VERSION}"
 
 # ── 6. nanobot-quant + Vibe-Trading (Research Agent) ──
-RUN echo "[bust=1377]" && pip install --break-system-packages \
+RUN echo "[bust=1381]" && pip install --break-system-packages \
         'mcp<2' \
-        git+https://github.com/DreamShepherd2006/nanobot-quant.git@510cc47 \
+        git+https://github.com/DreamShepherd2006/nanobot-quant.git@4f2d716 \
         git+https://github.com/DreamShepherd2006/Vibe-Trading.git@v0.1.12 \
-    && echo "✅ nanobot-quant @510cc47 (C190 账本「最近一轮判定」可见化，bust=1377) + vibe-trading @v0.1.12"
+    && echo "✅ nanobot-quant @4f2d716 (PR #651 模拟账本标的可选 + 588000 接入，bust=1381) + vibe-trading @v0.1.12"
 
 # ── 6b. Patch Vibe-Trading: create artifact parent dirs ──
 # backtest engines/base.py writes validation.json without mkdir,
