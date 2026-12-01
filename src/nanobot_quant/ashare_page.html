@@ -88,6 +88,7 @@
 <div class="card">
   <h2>🧪 模拟账本（不接券商） <span id="pp-meta" class="hint" style="float:right;font-size:12px;margin:0">加载中…</span></h2>
   <div class="stat" id="pp-kpi">加载中…</div>
+  <div id="pp-why" class="hint" style="margin-top:8px">最近一轮判定：—</div>
   <div id="pp-arms" style="margin-top:10px"></div>
   <div class="row" style="margin-top:12px">
     <label class="chk"><input type="checkbox" id="pp-enabled"> 启用模拟循环</label>
@@ -95,7 +96,7 @@
     <div class="fld">心跳（秒）<input type="number" id="pp-interval" min="30" max="1800" step="10"></div>
     <div class="fld">初始资金（元）<input type="number" id="pp-cash" min="1000" step="10000"></div>
     <div class="fld" title="G2 最小权利金门：净权利金 ÷ 往返成本（往返费 + 2 tick）≥ N 才开仓；0 = 关。只影响新开仓，不动存量持仓；报表里的「拦：权利金门槛」会显示它拦了多少次。">最小权利金倍数（0=关）<input type="number" id="pp-prem" min="0" max="20" step="0.5"></div>
-    <div class="fld" title="标的=profile 名，多个用逗号分隔，如 510050.SH=rent_low_vol, 588000.SH=high_vol_cd13；留空 = 全部走默认 profile。标的名必须在标的池内，否则保存时会报错。">标的 profile 绑定<input type="text" id="pp-profiles" size="34" placeholder="510050.SH=rent_low_vol"></div>
+    <div class="fld" title="标的=profile 名，多个用逗号分隔，如 510050.SH=rent_low_vol, 588000.SH=high_vol_cd13；留空 = 全部走默认 profile。标的名必须在标的池内，否则保存时会报错。">标的 profile 绑定<input type="text" id="pp-profiles" size="34" placeholder="例：510050.SH=b1a（留空 = 全部走默认）"></div>
     <button id="pp-save">保存并应用</button>
     <button class="ghost" id="pp-round">立即跑一轮</button>
     <button class="ghost" id="pp-reset">重置账本</button>
@@ -567,13 +568,66 @@ function renderPaperArms(j) {
   html += '<div class="hint" style="margin-top:4px">两臂共用同一份行情与同一套入场、选档规则，<b>只差止盈条件</b> —— '
         + 'A = 权利金回落 50%；B = TD 高9 且浮盈。DTE ≤ 5 强平两臂都保留（时间维度退出，不是止损）。'
         + '持仓会分叉（B 拿得更久 → 额度门可能先拦住它），这是策略层对照、不是单函数对照。'
-        + '胜率 = 已平仓单中 realized > 0 的占比（按笔，不按张）。</div>';
+        + '胜率 = 已平仓单中 realized > 0 的占比（按笔，不按张）。'
+        + '实时账本只跑 A/B 两臂；臂 C（固定持有 5 个交易日）需逐交易日计数，只在历史回放里提供。</div>';
   $('pp-arms').innerHTML = html;
+}
+
+const _REJ_LABEL = {
+  no_signal: '无信号', wave_gate: '同浪门', quota: '张数额度', no_contract: '无合适合约',
+  no_cash: '资金不足担保', no_quote: '无有效报价', no_spot: '无标的现价',
+  already_open: '合约已持仓', open_fail: '开仓被拒'
+};
+
+// 最近一轮「为何没开仓」：每标一条判定 + 拦因计数 + 最近低9/尝试/开仓时刻（纯只读展示）
+function renderPaperWhy(j) {
+  const el = $('pp-why');
+  if (!el) return;
+  const lr = j.last_round || {};
+  if (lr.in_session === false) {
+    el.innerHTML = '最近一轮：<b>非交易时段</b>待命（上次执行 ' + (lr.ts || '—') + '）';
+    return;
+  }
+  if (!lr.ts) { el.textContent = '最近一轮判定：循环尚未跑过'; return; }
+  const arms = lr.arms || {};
+  const blocks = [];
+  ['A', 'B'].forEach(a => {
+    const d = arms[a];
+    if (!d) return;
+    const dec = d.decisions || {}, rej = d.rejects || {}, seen = d.seen || {};
+    const codes = Object.keys(rej).map(k => (_REJ_LABEL[k] || k) + ' × ' + rej[k]);
+    const rows = Object.keys(dec).map(sym => {
+      const x = dec[sym] || {};
+      let s;
+      if (x.action === 'sell_open') {
+        s = '<span class="ok">已开仓 ' + (x.code || '') + '</span>';
+      } else if (x.action === 'skip') {
+        const lab = _REJ_LABEL[x.code] || x.code;
+        const rsn = (x.reason && x.reason !== lab) ? '（' + x.reason + '）' : '';
+        s = '<span class="bad">拦：' + lab + rsn + '</span>';
+      } else {
+        s = '无信号（买9 ' + (x.setup ?? '—') + '/' + (x.need ?? 9)
+          + (x.cd ? '，CD ' + x.cd + '/13' : '') + '）';
+      }
+      const sv = seen[sym] || {};
+      const ex = [];
+      if (sv.last_signal_ts) ex.push('最近低9 ' + String(sv.last_signal_ts).slice(11, 16));
+      if (sv.last_attempt_ts) ex.push('最近尝试 ' + String(sv.last_attempt_ts).slice(11, 16));
+      if (sv.last_open_ts) ex.push('最近开仓 ' + String(sv.last_open_ts).slice(11, 16));
+      return '<code>' + sym + '</code> ' + s
+        + (ex.length ? ' <span class="hint">· ' + ex.join(' · ') + '</span>' : '');
+    });
+    blocks.push('<div style="margin-top:2px"><b>臂 ' + a + '</b>　拦因：' + (codes.join('　') || '无')
+      + '<div style="margin-left:14px">' + (rows.join('<br>') || '<span class="hint">本轮无判定</span>') + '</div></div>');
+  });
+  el.innerHTML = '<div style="margin-bottom:2px">最近一轮判定（' + lr.ts + ' · 每标的一条）：</div>'
+    + blocks.join('');
 }
 
 function renderPaper(j) {
   renderPaperKpi(j);
   renderPaperArms(j);
+  renderPaperWhy(j);
   renderPaperPositions(j);
   renderPaperFills(j);
   renderArmB(j);
