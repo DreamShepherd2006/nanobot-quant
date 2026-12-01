@@ -61,7 +61,7 @@ STATE_NAME = "state.json"
 LOG_PREFIX = "[ASHARE-PAPER]"
 DEFAULT_INTERVAL_S = 60
 INTERVAL_RANGE = (30, 1800)
-DEFAULT_SYMBOLS = ["510050.SH"]        # 收租基本盘；588000 要等 cd13 引擎（PR 4）
+DEFAULT_SYMBOLS = ["510050.SH"]        # 收租基本盘；其余池内标的由页面「账本标的」勾选（588000 需绑 high_vol_cd13）
 DEFAULT_INITIAL_CASH = 500_000.0
 BARS = 640                             # 腾讯单次上限
 ENTRY_COUNT = 9                        # 低9（买 setup 首穿）
@@ -935,10 +935,16 @@ def state(limit_fills: int = FILLS_KEEP) -> dict:
         profiles = [pp.snapshot(sym, params) for sym in (cfg.get("symbols") or [])]
     except Exception as e:      # noqa: BLE001 — 配置坏了不拖垮页面
         profiles = [{"error": f"{type(e).__name__}: {e}"}]
+    # 可选标的池（页面「账本标的」勾选项来源）：读不到就退回当前配置里的标的
+    try:
+        pool = [{"code": code, "label": label} for code, label in tape.POOL_UNDERLYINGS]
+    except Exception:       # noqa: BLE001 — 池表异常不拖垮页面
+        pool = [{"code": str(s), "label": ""} for s in (cfg.get("symbols") or [])]
     return {
         "label": "模拟账本（不接券商）",
         "config": cfg,
         "profiles": profiles,
+        "pool": pool,
         "runner": runner_state(),
         "ledger": a["ledger"],
         "consistency": a["consistency"],

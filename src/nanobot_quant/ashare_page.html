@@ -102,6 +102,12 @@
     <button class="ghost" id="pp-reset">重置账本</button>
     <span id="pp-msg"></span>
   </div>
+  <div class="row" style="margin-top:6px">
+    <span class="hint" style="min-width:76px">账本标的</span>
+    <span id="pp-syms" class="hint">加载中…</span>
+  </div>
+  <div class="hint" style="margin-top:2px">未绑定 profile 的标的走<b>默认规则</b>（买9 · 虚值≥5% · 止盈 50% · DTE≤5 强平）；
+    生效值见下方「标的 profile 生效值」。588000 想按接货持有跑，需在上方 profile 绑定写 <code>588000.SH=high_vol_cd13</code>。</div>
   <div id="pp-profiles-view" class="hint" style="margin-top:6px">标的 profile 生效值：—</div>
   <div id="pp-pos" class="hint">暂无持仓</div>
   <div id="pp-fills"></div>
@@ -634,6 +640,7 @@ function renderPaper(j) {
   renderProfiles(j);
   if (!ppLoaded) {
     const cfg = j.config || {};
+    renderPaperSyms(j);
     $('pp-enabled').checked = !!cfg.enabled;
     $('pp-arm-b').checked = !!cfg.second_arm;
     $('pp-interval').value = cfg.interval_s;
@@ -643,6 +650,24 @@ function renderPaper(j) {
     $('pp-profiles').value = Object.keys(pm).map(k => k + '=' + pm[k]).join(', ');
     ppLoaded = true;
   }
+}
+
+// 账本标的勾选（候选 = 后端 pool，回填 = 当前配置）。只在首次加载/保存后重绘，
+// 避免 10s 轮询把用户勾到一半的状态重置。
+function renderPaperSyms(j) {
+  const box = $('pp-syms');
+  if (!box) return;
+  const cfg = j.config || {};
+  const cur = {};
+  (cfg.symbols || []).forEach(s => { cur[String(s).toUpperCase()] = true; });
+  const pool = (j.pool && j.pool.length) ? j.pool
+    : (cfg.symbols || []).map(c => ({ code: c, label: '' }));
+  box.innerHTML = pool.map(p => {
+    const code = String(p.code || '').toUpperCase();
+    const lab = p.label ? '（' + p.label + '）' : '';
+    return '<label class="chk" style="margin-right:10px"><input type="checkbox" data-sym="'
+      + code + '"' + (cur[code] ? ' checked' : '') + '> ' + code + lab + '</label>';
+  }).join('');
 }
 
 function renderProfiles(j) {
@@ -678,6 +703,8 @@ $('pp-save').onclick = async () => {
       interval_s: Number($('pp-interval').value),
       initial_cash: Number($('pp-cash').value),
       params: { min_premium_ratio: Number($('pp-prem').value || 0) },
+      symbols: Array.prototype.slice.call(document.querySelectorAll('#pp-syms input[data-sym]'))
+        .filter(n => n.checked).map(n => n.getAttribute('data-sym')),
       profiles_text: $('pp-profiles').value,
     });
     $('pp-msg').innerHTML = '<span class="ok">已保存并应用</span>';
