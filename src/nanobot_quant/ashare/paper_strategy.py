@@ -80,6 +80,11 @@ class PaperParams:
     # 同浪门（一次持仓周期每标的只开 1 张）：2026-12-02 用户决定默认关闭。
     # 关闭后 max_per_underlying 才真正生效（否则「有仓即禁开」把同标的并发压到 1 张）。
     max_per_wave: int = 0            # 0 = 关闭（默认）；>0 = 每浪每标的最多 N 张
+    # 状态过滤（P3 / S2）：ADX14 滞回三态里 **U（趋势上行）时禁开新仓**。
+    # 只拦 BUY，不碰出场；状态取「截至决策时刻已完成」的最后一根 15m bar，
+    # 判定复用 ``modelb_forward.state_series``（交易时段栅格 v2），不另写一套。
+    # 默认 False = 零行为变化；数据不足时 fail-open 并计 ``state_na``。
+    state_filter: bool = False
     # 出场
     take_profit_pct: float = 50.0    # 权利金回落 50% 买回
     force_close_dte: int = 5         # DTE <= 5 强平（赚权利金的标的：宁可少赚也不接货）
@@ -171,6 +176,13 @@ class PaperParams:
         if not 0 <= int(self.max_per_wave or 0) <= 10:
             raise ValueError(
                 f"max_per_wave={self.max_per_wave!r} 非法，可选 0（关）或 1–10")
+        # 布尔旗标：从 JSON/表单进来可能是 "false"/"0" 这类字符串，
+        # ``bool("false")`` 为 True —— 统一在这里归一，避免闸门被静默打开。
+        if isinstance(self.state_filter, str):
+            self.state_filter = self.state_filter.strip().lower() in {
+                "1", "true", "yes", "on"}
+        else:
+            self.state_filter = bool(self.state_filter)
 
 
 # ``days_to_expiry`` 的唯一实现在 exit_rules（上面 import + re-export）：

@@ -97,6 +97,7 @@
     <div class="fld">初始资金（元）<input type="number" id="pp-cash" min="1000" step="10000"></div>
     <div class="fld" title="G2 最小权利金门：净权利金 ÷ 往返成本（往返费 + 2 tick）≥ N 才开仓；0 = 关。只影响新开仓，不动存量持仓；报表里的「拦：权利金门槛」会显示它拦了多少次。">最小权利金倍数（0=关）<input type="number" id="pp-prem" min="0" max="20" step="0.5"></div>
     <div class="fld" title="同浪门：某标的一次持仓周期内最多开几张；0 = 关（默认），>0 时该标的有在仓即禁止再开、把同标的并发压到 1 张——关掉后「单标的最大张数」才真正生效。只拦新开仓，不动出场。">每浪每标的上限（0=关）<input type="number" id="pp-wave" min="0" max="10" step="1"></div>
+    <label class="chk" title="P3 状态过滤：ADX14（15m，滞回 25 进/18 出）+ EMA55 斜率定 U/D/R，U（趋势上行）时禁开新仓；只拦开仓、不动出场。默认关。状态序列 = 记录器 15m 缓存（只读）+ 本轮 1m 帧；缓存未预热时 fail-open 并计「状态数据不足」，不静默。"><input type="checkbox" id="pp-state"> 状态过滤（ADX=U 禁开）</label>
     <div class="fld" title="标的=profile 名，多个用逗号分隔，如 510050.SH=rent_low_vol, 588000.SH=high_vol_cd13；留空 = 全部走默认 profile。标的名必须在标的池内，否则保存时会报错。">标的 profile 绑定<input type="text" id="pp-profiles" size="34" placeholder="例：510050.SH=b1a（留空 = 全部走默认）"></div>
     <button id="pp-save">保存并应用</button>
     <button class="ghost" id="pp-round">立即跑一轮</button>
@@ -150,6 +151,11 @@
         <option value="trading">交易日（工作日近似）</option>
       </select></div>
       <div class="fld" title="G2 最小权利金门：净权利金 ÷ 往返成本（往返手续费 + 2 tick）≥ N 才允许开仓；0 = 关（默认）。功能已就位，N 取多少留给参数优化阶段裁决。">最小权利金倍数（0=关）<input type="number" id="rp-prem" min="0" max="20" step="0.5" value="0"></div>
+      <div class="fld" title="P3 状态过滤：ADX14（15m，滞回 25 进/18 出）+ EMA55 斜率定 U/D/R，U（趋势上行）时禁开新仓；只拦开仓、不动出场。状态取截至决策时刻已完成的最后一根 15m bar。数据不足 fail-open 并计数。">状态过滤<select id="rp-state">
+        <option value="">默认（关）</option>
+        <option value="1">开（ADX=U 禁开）</option>
+        <option value="0">关</option>
+      </select></div>
       <div class="fld" title="标的 profile = 标的层规则整包（选档口径 / DTE / 信号 / 出场族）。默认 = P1.6 之前的口径（买9 + 虚值≥5%）；切换会换一套状态机，不只换一个数字。">标的 profile<select id="rp-profile"></select></div>
       <button id="rp-go">开始回放</button>
       <button class="ghost" id="rp-ds-refresh">🔄 刷新数据集</button>
@@ -583,6 +589,7 @@ function renderPaperArms(j) {
 const _REJ_LABEL = {
   no_signal: '无信号', wave_gate: '同浪门', quota: '张数额度', no_contract: '无合适合约',
   no_cash: '资金不足担保', no_quote: '无有效报价', no_spot: '无标的现价',
+  state_u: '状态过滤（ADX=U）', state_na: '状态数据不足（fail-open）',
   already_open: '合约已持仓', open_fail: '开仓被拒'
 };
 
@@ -648,6 +655,7 @@ function renderPaper(j) {
     $('pp-cash').value = cfg.initial_cash;
     $('pp-prem').value = ((cfg.params || {}).min_premium_ratio ?? 0);
     $('pp-wave').value = ((cfg.params || {}).max_per_wave ?? 0);
+    $('pp-state').checked = !!(cfg.params || {}).state_filter;
     const pm = (cfg.params || {}).profile_map || {};
     $('pp-profiles').value = Object.keys(pm).map(k => k + '=' + pm[k]).join(', ');
     ppLoaded = true;
@@ -707,6 +715,7 @@ $('pp-save').onclick = async () => {
       params: {
         min_premium_ratio: Number($('pp-prem').value || 0),
         max_per_wave: Number($('pp-wave').value || 0),
+        state_filter: $('pp-state').checked,
       },
       symbols: Array.prototype.slice.call(document.querySelectorAll('#pp-syms input[data-sym]'))
         .filter(n => n.checked).map(n => n.getAttribute('data-sym')),
@@ -871,6 +880,7 @@ async function startReplay() {
     arms: $('rp-arms').value,
     dte_basis: $('rp-dte-basis').value || '',
     min_premium_ratio: $('rp-prem').value === '' ? '' : Number($('rp-prem').value),
+    state_filter: $('rp-state').value,
     profile: $('rp-profile') ? $('rp-profile').value : '',
     start: $('rp-start').value || '',
     end: $('rp-end').value || '',

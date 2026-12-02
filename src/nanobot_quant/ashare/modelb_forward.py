@@ -379,6 +379,9 @@ def ema(vals, n: int) -> list:
     return out
 
 
+STATE_UP, STATE_DOWN, STATE_RANGE = "U", "D", "R"
+
+
 def state_series(bars) -> list[tuple]:
     """``[(ts, state)]``，state ∈ {U, D, R, None}（None = 预热不足）。"""
     closes = [b[4] for b in bars]
@@ -396,9 +399,9 @@ def state_series(bars) -> list[tuple]:
             in_trend = False
         if in_trend:
             slope = e55[i] - e55[i - SLOPE_K] if i >= SLOPE_K else 0.0
-            out.append((bars[i][0], "U" if slope > 0 else "D"))
+            out.append((bars[i][0], STATE_UP if slope > 0 else STATE_DOWN))
         else:
-            out.append((bars[i][0], "R"))
+            out.append((bars[i][0], STATE_RANGE))
     return out
 
 
@@ -411,6 +414,62 @@ def state_at(states, decision_ts: int):
         else:
             break
     return last
+
+
+def bars_from_1m(df) -> list[tuple]:
+    """1m K 线 → 15m bar 元组（``to_15m`` 同口径：交易时段栅格 v2）。
+
+    ``to_15m`` 用 ``date.astype(str)`` 拼 bar ts、要求 ``YYYYMMDD``；历史 CSV 的
+    ``date`` 可能是 ``date`` 对象（会拼出 ``2026-09-01`` 这种非法 ts），故统一归一。
+    1m 标签约定 = **bar 起始时刻**（QMT 导出与腾讯 1m 皆然）⇒ 当前 bar 的决策时刻
+    是 ``dt + 1min``，调用方换算 ``decision_ts`` 时须加上这一分钟，否则会漏掉
+    刚完成的那根 15m bar。
+    """
+    if df is None or len(df) == 0 or "dt" not in getattr(df, "columns", []):
+        return []
+    d = df.copy()
+    d["date"] = d["dt"].dt.strftime("%Y%m%d")
+    return to_15m(d)
+
+
+def states_from_1m(df) -> list[tuple]:
+    """1m K 线 → 15m 状态序列（``state_series``，与记录器同一套判定）。"""
+    return state_series(bars_from_1m(df))
+
+
+_LIVE_SEED: dict[str, list[tuple]] = {}
+
+
+def _live_seed(symbol: str, days: int = 40) -> list[tuple]:
+    """实时账本的 15m 预热 bar：本地 QMT CSV（进程内 memo，只读）。
+
+    记录器未开时 ``bars_15m.json`` 不会更新，光靠本轮 640 根 1m 帧不足 ``MIN_BARS``
+    ⇒ 从 ``ashare_data/qmt-etf-1m/`` 的 CSV 补历史。拿到的结果按标的 memo，
+    拿不到不缓存（下一轮再试，便于中途上传数据）。
+    """
+    got = _LIVE_SEED.get(symbol)
+    if got:
+        return got
+    bars = _seed_from_local(symbol, days)
+    if bars:
+        _LIVE_SEED[symbol] = bars
+    return bars
+
+
+def states_for_live(symbol: str, df=None) -> list[tuple]:
+    """实时账本用状态序列：15m 缓存 / 本地 CSV 预热 ∪ 本轮 1m 帧。
+
+    缓存（``bars_15m.json``）由记录器 ``update_bars()`` 独占写盘——这里只读，
+    避免账本线程与记录器线程同时改同一个文件；本轮帧补上最新的 15m 块。
+    预热不够时又拿不到本地 CSV ⇒ ``state_at`` 返回 ``None``，调用方按
+    **fail-open 并计数** 处理（不静默，也不假装闸门在工作）。
+    """
+    cache = load_bars_cache()
+    entry = cache.get(symbol) if isinstance(cache.get(symbol), dict) else {}
+    bars = _norm_bars(entry.get("bars"))
+    if len(bars) < MIN_BARS:
+        bars = _merge_bars(_live_seed(symbol), bars)
+    return state_series(_merge_bars(bars, bars_from_1m(df)))
 
 
 def decide_ts(day: datetime, decide_hm: int = 1445) -> int:
