@@ -46,6 +46,7 @@ from nanobot_quant.ashare import SIM_CAPITAL_BASELINE
 from nanobot_quant.ashare import option_chain as oc
 from nanobot_quant.ashare import modelb_forward as mf
 from nanobot_quant.ashare import paper_profiles as pp
+from nanobot_quant.ashare import knock_in as ki
 from nanobot_quant.ashare.exit_rules import DTE_BASES, dte_pair, trading_days_held
 from nanobot_quant.ashare.paper_ledger import PaperLedger
 from nanobot_quant.ashare.paper_strategy import (
@@ -452,6 +453,10 @@ def run(etf: pd.DataFrame, contracts: dict[str, dict],
 
     # 「一浪」= 该标的从空仓到再次空仓；平仓后清位，允许下一浪再开
     wave_done: set[str] = set()
+    # B2 障碍状态机（C203）：一浪内不可逆，空仓才归 idle；默认关 ⇒ 零成本
+    knock_state = ki.IDLE
+    knock_bars = 0
+    knock_events: list[dict] = []
     stats = defaultdict(int)
     daily: list[dict] = []
     # 日级「可成交」探针（2026-11-30）：每日收盘时看链上是否真有合规候选。
@@ -545,6 +550,27 @@ def run(etf: pd.DataFrame, contracts: dict[str, dict],
                     stats["dte_force"] += 1
                 wave_done.discard(sp.underlying)
 
+        # 3.5) B2 障碍状态推进（只用当前已存在的 open 批次 ⇒ 开仓当根 bar 不参与，
+        #      避免「bar 内先跌破、收盘才开仓」的同 bar 前视）。
+        if eff.knock_in_filter:
+            has_open_now = ki.has_open(led.shorts.values(), underlying)
+            kb = ki.barrier_of(led.shorts.values(), underlying)
+            if has_open_now and kb is None:
+                stats["knock_na"] += 1
+            prev_k = knock_state
+            knock_state = ki.step(knock_state, low=float(row["low"]), close=spot,
+                                  barrier=kb, has_open=has_open_now)
+            knock_bars += 1
+            if knock_state != prev_k:
+                if knock_state == ki.KNOCKED:
+                    stats["knock_n"] += 1
+                elif knock_state == ki.RECOVERED:
+                    stats["recover_n"] += 1
+                if len(knock_events) < 200:
+                    knock_events.append({"ts": ts, "state": knock_state,
+                                         "spot": spot, "low": float(row["low"]),
+                                         "barrier": kb})
+
         # 4) 信号 → 选档 → 开仓
         if bool(row["signal"]):
             stats["signal"] += 1
@@ -558,7 +584,10 @@ def run(etf: pd.DataFrame, contracts: dict[str, dict],
             if st_states is not None:
                 st_state = mf.state_at(
                     st_states, int((t + timedelta(minutes=1)).strftime("%Y%m%d%H%M%S")))
-            if not ok_cnt:
+            if eff.knock_in_filter and ki.blocks(knock_state):
+                # B2 障碍门优先于额度门：先判风险状态、再判额度（§33.90.7 ③）
+                stats["block_knocked"] += 1
+            elif not ok_cnt:
                 stats["block_quota"] += 1
             elif eff.max_per_wave and underlying in wave_done:
                 stats["block_wave"] += 1
@@ -635,6 +664,8 @@ def run(etf: pd.DataFrame, contracts: dict[str, dict],
     trading_days = [d["date"] for d in daily]
     day_quality = {k: sorted(set(v)) for k, v in dq.items()}
     return {"ledger": led, "stats": dict(stats), "daily": daily,
+            "knock": {"enabled": bool(eff.knock_in_filter), "state": knock_state,
+                      "bars": knock_bars, "events": knock_events},
             "day_quality": day_quality,
             "profile": pp.snapshot(underlying, params),
             "cycle": led.cycle_stats(trading_days=trading_days,
@@ -680,6 +711,7 @@ def _summary(res: dict, params: PaperParams, arm: str = ARM_A,
         f"| 拦：额度 | {st.get('block_quota', 0)} |",
         f"| 拦：同浪 | {st.get('block_wave', 0)} |",
         f"| 拦：U 状态（ADX 上行）| {st.get('block_state_u', 0)} |",
+        f"| 拦：敲入/已收复（B2 停新仓）| {st.get('block_knocked', 0)} |",
         f"| 拦：同合约已持仓 | {st.get('block_dup_contract', 0)} |",
         f"| 拦：无合适合约 | {st.get('block_no_candidate', 0)} |",
         f"| 拦：权利金门槛（G2）| {st.get('block_prem', 0)} |",
@@ -687,6 +719,7 @@ def _summary(res: dict, params: PaperParams, arm: str = ARM_A,
         f"| 拦：成交价非正 | {st.get('block_price', 0)} |",
         f"| 拦：开仓失败（其他）| {st.get('block_open_fail', 0)} |",
         f"| 状态数据不足（fail-open）| {st.get('state_na', 0)} |",
+        f"| 敲入次数 / 收复次数 | {st.get('knock_n', 0)} / {st.get('recover_n', 0)} |",
         "",
     ]
     if st.get('hold_na'):
@@ -802,6 +835,7 @@ def _arm_row(arm: str, res: dict) -> dict:
         "consistency": led.check_consistency(),
         "daily": res["daily"],
         "cycle": res.get("cycle") or {},
+        "knock": res.get("knock") or {},
         "profile": res.get("profile") or {},
         "shorts": [s.to_dict() for s in led.shorts.values()],
         "fills_detail": list(led.fills),
@@ -851,6 +885,7 @@ def run_replay(*, etf_csv: str, opt_dirs, contracts_csv: str,
                dte_basis: str | None = None,
                min_premium_ratio: float | None = None,
                state_filter: bool | None = None,
+               knock_in_filter: bool | None = None,
                profile: str | None = None,
                profile_map: dict | None = None,
                start: str | None = None, end: str | None = None,
@@ -864,6 +899,9 @@ def run_replay(*, etf_csv: str, opt_dirs, contracts_csv: str,
     ``min_premium_ratio``：G2 最小权利金门（净权利金 ÷ 往返成本 ≥ N）；留空/0 = 关。
     ``state_filter``：P3 状态过滤（ADX14 三态里 U = 趋势上行时禁开新仓）；
     留空 = ``PaperParams`` 默认（关）。只拦开仓，不动出场。
+    ``knock_in_filter``：B2 「敲入后停新仓」（C203，见 §33.90）；留空 = 默认关。
+    knocked 由 ETF 1m bar 的 low 与「最早未平批次行权价」判定，一浪内不可逆，
+    只拦新开卖 Put，不动出场与到期结算。
     ``profile``：标的 profile 名（见 :mod:`paper_profiles`）；留空 = 默认 profile，
     与 P1.6 之前完全一致。
     ``profile_map``：``{标的: profile 名}`` 绑定表（页面传持久化配置里的绑定）；
@@ -911,6 +949,8 @@ def run_replay(*, etf_csv: str, opt_dirs, contracts_csv: str,
         kwargs["min_premium_ratio"] = ratio
     if state_filter is not None:
         kwargs["state_filter"] = bool(state_filter)
+    if knock_in_filter is not None:
+        kwargs["knock_in_filter"] = bool(knock_in_filter)
     # 标的 ↔ profile 绑定：先铺持久化绑定表，再用本次显式 profile 覆盖本标的
     # （未知名在 PaperParams 构造时 fail-closed，不静默回退默认）。
     merged_pm: dict[str, str] = {}
@@ -1115,6 +1155,7 @@ def _cell_row(sym: str, arm: str, row: dict, params: dict | None = None) -> dict
             "hold_n_days": hold_n,
             "min_premium_ratio": p.get("min_premium_ratio"),
             "state_filter": bool(p.get("state_filter")),
+            "knock_in_filter": bool(p.get("knock_in_filter")),
             "max_per_wave": p.get("max_per_wave"),
             "profile": p.get("profile") or "default",
             "signal": p.get("signal"),
@@ -1147,7 +1188,9 @@ def _matrix_markdown(syms: list[str], per_symbol: dict, cells: list[dict],
         f"到期窗口 [{_e('min_dte', params.min_dte)}, {_e('max_dte', params.max_dte)}] · "
         f"每浪 {_e('max_per_wave', params.max_per_wave) or '关'} · "
         f"DTE 口径 {('交易日' if _e('dte_basis', params.dte_basis) == 'trading' else '自然日')}"
-        f"（{_e('dte_basis', params.dte_basis)}）· profile {eff0.get('profile') or 'default'}",
+        f"（{_e('dte_basis', params.dte_basis)}）· profile {eff0.get('profile') or 'default'} · "
+        f"状态过滤 {'开' if _e('state_filter', params.state_filter) else '关'} · "
+        f"敲入门 {'开' if _e('knock_in_filter', params.knock_in_filter) else '关'}",
         "",
         "## 矩阵（逐格独立）", "",
         "| 标的 | 臂 | profile | 净值 | 收益率 | 已实现 | 未实现 | 成交 | 平仓 | 胜率 | 可成交日 | 空仓率 | 一致性 |",
@@ -1203,6 +1246,7 @@ def run_matrix(*, cells, opt_dirs, contracts_csv, initial: float = DEFAULT_INITI
                min_dte: int | None = None, max_dte: int | None = None,
                dte_basis: str | None = None, min_premium_ratio: float | None = None,
                state_filter: bool | None = None,
+               knock_in_filter: bool | None = None,
                profile: str | None = None,
                profile_map: dict | None = None,
                start: str | None = None, end: str | None = None,
@@ -1247,6 +1291,7 @@ def run_matrix(*, cells, opt_dirs, contracts_csv, initial: float = DEFAULT_INITI
             underlying=sym, initial=initial, arms=arms, tp=tp, force_dte=force_dte,
             min_dte=min_dte, max_dte=max_dte, dte_basis=dte_basis,
             min_premium_ratio=min_premium_ratio, state_filter=state_filter,
+            knock_in_filter=knock_in_filter,
             profile=(cell.get("profile") or profile),
             profile_map=profile_map,
             start=start, end=end, progress=_prog)
@@ -1397,6 +1442,13 @@ def resolve_inputs(body: dict, *, root: str | Path | None = None,
             shared["state_filter"] = v.strip().lower() in {"1", "true", "yes", "on"}
         else:
             shared["state_filter"] = bool(v)
+    v = body.get("knock_in_filter")
+    if v not in (None, ""):
+        # 同上：字符串 "false" 不能被 bool() 当真值
+        if isinstance(v, str):
+            shared["knock_in_filter"] = v.strip().lower() in {"1", "true", "yes", "on"}
+        else:
+            shared["knock_in_filter"] = bool(v)
     db = body.get("dte_basis")
     if db not in (None, ""):
         db = str(db).strip().lower()
@@ -1654,6 +1706,8 @@ def main(argv: list[str] | None = None) -> int:
                     help="G2 最小权利金倍数（净权利金 ÷ 往返成本）；0/留空 = 关")
     ap.add_argument("--state-filter", action="store_true",
                     help="P3 状态过滤：ADX14 三态里 U（趋势上行）禁开新仓；不带则关")
+    ap.add_argument("--knock-in", action="store_true",
+                    help="B2 敲入门（C203）：ETF 1m low 跌破最早未平批次行权价 → 本浪停新仓；不带则关")
     ap.add_argument("--profile", default="",
                     help="标的 profile 名（留空 = 默认；可选：" +
                          " / ".join(pp.PROFILES) + "）")
@@ -1685,6 +1739,7 @@ def main(argv: list[str] | None = None) -> int:
             dte_basis=a.dte_basis,
             min_premium_ratio=a.prem,
             state_filter=True if a.state_filter else None,
+            knock_in_filter=True if a.knock_in else None,
             profile=a.profile or None,
             profile_map=pmap or None,
             start=a.start or None, end=a.end or None,

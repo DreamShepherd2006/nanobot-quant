@@ -70,6 +70,7 @@ PARAM_GROUPS: list[tuple[str, list[tuple[str, str]]]] = [
     ]),
     ("入场", [
         ("state_filter", "状态过滤（ADX14=U 趋势上行时禁开新仓，只拦开仓）"),
+        ("knock_in_filter", "敲入门（B2：low ≤ 最早未平批次行权价 → 本浪停新仓，只拦开仓）"),
     ]),
     ("出场", [
         ("take_profit_pct", "止盈（权利金回落 %）"),

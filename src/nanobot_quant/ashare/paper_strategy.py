@@ -85,6 +85,12 @@ class PaperParams:
     # 判定复用 ``modelb_forward.state_series``（交易时段栅格 v2），不另写一套。
     # 默认 False = 零行为变化；数据不足时 fail-open 并计 ``state_na``。
     state_filter: bool = False
+    # B2「敲入后停新仓」障碍状态机（C203，2026-12-02 四项拍板，见 §33.90）：
+    # 观察价 = ETF 1m bar 的 low，barrier = 该标的**最早未平批次**的行权价 K；
+    # low <= K 记 knocked、之后 close >= K 记 recovered，**一浪内不可逆**，
+    # 只有该标的全部空仓才回到 idle。只拦新开卖 Put，出场一律不受影响。
+    # 默认 False = 零行为变化；实现见 :mod:`nanobot_quant.ashare.knock_in`。
+    knock_in_filter: bool = False
     # 出场
     take_profit_pct: float = 50.0    # 权利金回落 50% 买回
     force_close_dte: int = 5         # DTE <= 5 强平（赚权利金的标的：宁可少赚也不接货）
@@ -183,6 +189,11 @@ class PaperParams:
                 "1", "true", "yes", "on"}
         else:
             self.state_filter = bool(self.state_filter)
+        if isinstance(self.knock_in_filter, str):
+            self.knock_in_filter = self.knock_in_filter.strip().lower() in {
+                "1", "true", "yes", "on"}
+        else:
+            self.knock_in_filter = bool(self.knock_in_filter)
 
 
 # ``days_to_expiry`` 的唯一实现在 exit_rules（上面 import + re-export）：

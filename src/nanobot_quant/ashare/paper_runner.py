@@ -48,6 +48,7 @@ from nanobot_quant.ashare import modelb_forward as mf
 from nanobot_quant.ashare import option_chain as oc
 from nanobot_quant.ashare import paper_ledger as pl
 from nanobot_quant.ashare import paper_profiles as pp
+from nanobot_quant.ashare import knock_in as ki
 from nanobot_quant.ashare import paper_strategy as ps
 from nanobot_quant.ashare import tape
 from nanobot_quant.ashare import td_panel as tp
@@ -640,6 +641,7 @@ class PaperRunner(LiveRunnerBase):
                                "decisions": {}, "rejects": {}}
         wave = meta.setdefault("wave_open", {})
         last_bar = meta.setdefault("last_bar", {})
+        knock = meta.setdefault("knock", {})   # B2：{sym: {"state", "ts"}}（一浪内不可逆）
         seen = meta.setdefault("seen", {})       # 每标的：最近低9 / 最近尝试开仓时刻
         decisions: dict[str, Any] = out["decisions"]
         rejects: dict[str, int] = out["rejects"]
@@ -736,6 +738,14 @@ class PaperRunner(LiveRunnerBase):
             if spot <= 0:
                 _reject("no_spot", sym, "取不到标的现价", **prog)
                 continue
+            # B2 障碍门（C203）：先判风险状态、再判额度；一浪内不可逆。
+            # 只拦新开仓 —— 出场 / 到期结算链路不受影响。
+            if eff.knock_in_filter:
+                kn_state = self._knock_advance(knock, sym, df, led)
+                if ki.blocks(kn_state):
+                    _reject("knocked", sym,
+                            f"敲入门：{ki.describe(kn_state)} → 本浪停新仓", **prog)
+                    continue
             if eff.max_per_wave > 0 and wave.get(sym):
                 _reject("wave_gate", sym, "同浪门：本浪已开过仓", **prog)
                 continue
@@ -827,6 +837,42 @@ class PaperRunner(LiveRunnerBase):
         return ps.should_close(target, mark, today, params, rules=rules)
 
     # ── 内部 ──
+    def _knock_advance(self, knock_map: dict, sym: str, df, led) -> str:
+        """推进 B2 障碍状态（逐根 bar，顺序敏感；回放与实时共用 ``knock_in``）。
+
+        - 空仓 ⇒ 归 ``idle``（一浪结束），并把游标推到最后一根 bar，
+          使新开仓那根 bar 不参与判定（避开「bar 内先跌破、收盘才开仓」的前视）；
+        - 有仓 ⇒ 从上次游标之后逐根推进，barrier = 最早未平批次行权价。
+        """
+        rec = knock_map.setdefault(sym, {"state": ki.IDLE, "ts": ""})
+        st = str(rec.get("state") or ki.IDLE)
+        if df is None or not len(df):
+            return st
+        last_row_ts = str(df["dt"].iloc[-1]) if "dt" in df.columns else ""
+        has_open = ki.has_open(led.shorts.values(), sym)
+        if not has_open:
+            rec["state"] = ki.IDLE
+            if last_row_ts:
+                rec["ts"] = last_row_ts
+            return ki.IDLE
+        barrier = ki.barrier_of(led.shorts.values(), sym)
+        if barrier is None:
+            return st
+        last_ts = str(rec.get("ts") or "")
+        bars = []
+        for row in df.itertuples(index=False):
+            t = str(getattr(row, "dt", ""))
+            if last_ts and t <= last_ts:
+                continue
+            bars.append({"low": getattr(row, "low", None),
+                         "close": getattr(row, "close", None)})
+            last_ts = t
+        if bars:
+            st = ki.advance(st, bars, barrier=barrier, has_open=True)
+            rec["ts"] = last_ts
+        rec["state"] = st
+        return st
+
     def _first_cross(self, df, last_bar: dict, sym: str,
                      profile=None) -> dict | None:
         """入场信号首穿（每根 bar 只判一次，``last_bar`` 跨轮去重）。
