@@ -553,11 +553,18 @@ def run(etf: pd.DataFrame, contracts: dict[str, dict],
                 # G2 最小权利金门（min_premium_ratio>0 时生效）：被它拦掉的档位
                 # 不计入候选，但要把「是门槛拦的」与「市场真没货」分开——
                 # 否则 0 成交看上去跟没信号一样。
+                # 已持仓合约必须先排除：同一标的有多个可卖合约，叠仓应该换一个，
+                # 旧行为选回同一档 → 「合约已有持仓」→ 叠仓永远失败。
+                held = {str(s.code) for s in led.shorts.values()
+                        if s.underlying == underlying}
                 g2: dict = {}
-                pick = pick_put(chain, spot, today, eff, stats=g2)
+                pick = pick_put(chain, spot, today, eff, stats=g2,
+                                exclude_codes=held)
                 if pick is None:
                     if g2.get("prem_gate"):
                         stats["block_prem"] += 1
+                    elif g2.get("held_pass"):
+                        stats["block_dup_contract"] += 1
                     else:
                         stats["block_no_candidate"] += 1
                 else:
@@ -576,7 +583,15 @@ def run(etf: pd.DataFrame, contracts: dict[str, dict],
                         wave_done.add(underlying)
                     else:
                         why = r.get("reason", "")
-                        stats["block_price" if "成交价" in why else "block_funds"] += 1
+                        if "成交价" in why:
+                            stats["block_price"] += 1
+                        elif "担保不足" in why:
+                            stats["block_funds"] += 1
+                        elif "已有持仓" in why:
+                            # 兜底：理论上排除已持仓后不应再出现，出现即真重复
+                            stats["block_dup_contract"] += 1
+                        else:
+                            stats["block_open_fail"] += 1
 
         if last_of_day:
             # 日级探针（只读）：该交易日到底有没有可选合约
@@ -646,10 +661,12 @@ def _summary(res: dict, params: PaperParams, arm: str = ARM_A,
         f"| 到期作废 | {st.get('settle_otm', 0)} |",
         f"| 拦：额度 | {st.get('block_quota', 0)} |",
         f"| 拦：同浪 | {st.get('block_wave', 0)} |",
+        f"| 拦：同合约已持仓 | {st.get('block_dup_contract', 0)} |",
         f"| 拦：无合适合约 | {st.get('block_no_candidate', 0)} |",
         f"| 拦：权利金门槛（G2）| {st.get('block_prem', 0)} |",
         f"| 拦：资金不足 | {st.get('block_funds', 0)} |",
         f"| 拦：成交价非正 | {st.get('block_price', 0)} |",
+        f"| 拦：开仓失败（其他）| {st.get('block_open_fail', 0)} |",
         "",
     ]
     if st.get('hold_na'):
@@ -967,7 +984,7 @@ def run_replay(*, etf_csv: str, opt_dirs, contracts_csv: str,
         f"（前 {window['no_option_pre_days']} 天 / 后 {window['no_option_post_days']} 天）"
         " —— 该段买9 计入「拦：无合适合约」，**不进循环效率分母**",
         f"- 规则参数：止盈 {params.take_profit_pct:.0f}% · DTE 强平 ≤{params.force_close_dte} · "
-        f"到期窗口 [{params.min_dte}, {params.max_dte}] · 每浪 {params.max_per_wave}",
+        f"到期窗口 [{params.min_dte}, {params.max_dte}] · 每浪 {params.max_per_wave or '关'}",
         (f"- 标的 profile：**{prof.name}** — {prof.label}"
          f"（信号 {prof.signal} · 选档 {prof.pick_mode}"
          + (f" |Δ|{prof.delta_target:g}±{prof.delta_band:g}"
@@ -1095,7 +1112,7 @@ def _matrix_markdown(syms: list[str], per_symbol: dict, cells: list[dict],
         f"- 规则参数（首个标的生效值）：止盈 {_e('take_profit_pct', params.take_profit_pct):.0f}% · "
         f"DTE 强平 ≤{_e('force_close_dte', params.force_close_dte)} · "
         f"到期窗口 [{_e('min_dte', params.min_dte)}, {_e('max_dte', params.max_dte)}] · "
-        f"每浪 {_e('max_per_wave', params.max_per_wave)} · "
+        f"每浪 {_e('max_per_wave', params.max_per_wave) or '关'} · "
         f"DTE 口径 {('交易日' if _e('dte_basis', params.dte_basis) == 'trading' else '自然日')}"
         f"（{_e('dte_basis', params.dte_basis)}）· profile {eff0.get('profile') or 'default'}",
         "",

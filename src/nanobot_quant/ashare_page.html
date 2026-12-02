@@ -96,6 +96,7 @@
     <div class="fld">心跳（秒）<input type="number" id="pp-interval" min="30" max="1800" step="10"></div>
     <div class="fld">初始资金（元）<input type="number" id="pp-cash" min="1000" step="10000"></div>
     <div class="fld" title="G2 最小权利金门：净权利金 ÷ 往返成本（往返费 + 2 tick）≥ N 才开仓；0 = 关。只影响新开仓，不动存量持仓；报表里的「拦：权利金门槛」会显示它拦了多少次。">最小权利金倍数（0=关）<input type="number" id="pp-prem" min="0" max="20" step="0.5"></div>
+    <div class="fld" title="同浪门：某标的一次持仓周期内最多开几张；0 = 关（默认），>0 时该标的有在仓即禁止再开、把同标的并发压到 1 张——关掉后「单标的最大张数」才真正生效。只拦新开仓，不动出场。">每浪每标的上限（0=关）<input type="number" id="pp-wave" min="0" max="10" step="1"></div>
     <div class="fld" title="标的=profile 名，多个用逗号分隔，如 510050.SH=rent_low_vol, 588000.SH=high_vol_cd13；留空 = 全部走默认 profile。标的名必须在标的池内，否则保存时会报错。">标的 profile 绑定<input type="text" id="pp-profiles" size="34" placeholder="例：510050.SH=b1a（留空 = 全部走默认）"></div>
     <button id="pp-save">保存并应用</button>
     <button class="ghost" id="pp-round">立即跑一轮</button>
@@ -646,6 +647,7 @@ function renderPaper(j) {
     $('pp-interval').value = cfg.interval_s;
     $('pp-cash').value = cfg.initial_cash;
     $('pp-prem').value = ((cfg.params || {}).min_premium_ratio ?? 0);
+    $('pp-wave').value = ((cfg.params || {}).max_per_wave ?? 0);
     const pm = (cfg.params || {}).profile_map || {};
     $('pp-profiles').value = Object.keys(pm).map(k => k + '=' + pm[k]).join(', ');
     ppLoaded = true;
@@ -702,7 +704,10 @@ $('pp-save').onclick = async () => {
       second_arm: $('pp-arm-b').checked,
       interval_s: Number($('pp-interval').value),
       initial_cash: Number($('pp-cash').value),
-      params: { min_premium_ratio: Number($('pp-prem').value || 0) },
+      params: {
+        min_premium_ratio: Number($('pp-prem').value || 0),
+        max_per_wave: Number($('pp-wave').value || 0),
+      },
       symbols: Array.prototype.slice.call(document.querySelectorAll('#pp-syms input[data-sym]'))
         .filter(n => n.checked).map(n => n.getAttribute('data-sym')),
       profiles_text: $('pp-profiles').value,

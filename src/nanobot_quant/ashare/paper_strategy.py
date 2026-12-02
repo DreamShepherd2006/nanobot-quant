@@ -77,7 +77,9 @@ class PaperParams:
     # 张数
     max_per_underlying: int = 3
     max_total: int = 6
-    max_per_wave: int = 1            # 同浪（一次持仓周期）每标的只开 1 张；0 = 关闭
+    # 同浪门（一次持仓周期每标的只开 1 张）：2026-12-02 用户决定默认关闭。
+    # 关闭后 max_per_underlying 才真正生效（否则「有仓即禁开」把同标的并发压到 1 张）。
+    max_per_wave: int = 0            # 0 = 关闭（默认）；>0 = 每浪每标的最多 N 张
     # 出场
     take_profit_pct: float = 50.0    # 权利金回落 50% 买回
     force_close_dte: int = 5         # DTE <= 5 强平（赚权利金的标的：宁可少赚也不接货）
@@ -165,6 +167,10 @@ class PaperParams:
         if ratio < 0 or ratio > 20:
             raise ValueError(
                 f"min_premium_ratio={self.min_premium_ratio!r} 越界，须在 0–20（0 = 关）")
+        # 0 = 关闭；负数会被 `> 0` 判定当「关」静默生效 —— 非法值在入口报错。
+        if not 0 <= int(self.max_per_wave or 0) <= 10:
+            raise ValueError(
+                f"max_per_wave={self.max_per_wave!r} 非法，可选 0（关）或 1–10")
 
 
 # ``days_to_expiry`` 的唯一实现在 exit_rules（上面 import + re-export）：
@@ -189,7 +195,8 @@ def net_yield_pct(strike: float, bid: float, mult: int = DEFAULT_MULT,
 
 def rank_puts(chain: list[dict], spot: float, today: date,
               params: PaperParams | None = None,
-              stats: dict | None = None) -> list[dict]:
+              stats: dict | None = None, *,
+              exclude_codes: set[str] | None = None) -> list[dict]:
     """全部通过选档过滤的卖出 put 候选，按净收益率降序（同分保持入参顺序）。
 
     这是选档规则的**唯一实现** —— ``pick_put()`` 只是取它的第一项，页面
@@ -204,6 +211,13 @@ def rank_puts(chain: list[dict], spot: float, today: date,
     被这道门拦掉的档位不计入返回列表，但**计入** ``stats["prem_gate"]``（可选出参，
     调用方把它写进拒绝统计/报告，不静默）。启用时返回项额外带 ``premium_ratio`` /
     ``round_trip_cost``，页面据此把「差多少倍」显示出来。
+
+    ``exclude_codes`` = 已有持仓的合约代码集合，这些合约**在通过全部过滤后**才被
+    剔除——先过滤再排除，才能把「本来会选它、只因已持仓才跳过」计入
+    ``stats["held_pass"]``，从而在无候选时区分「同合约已持仓」（换个合约就能叠仓）
+    与「市场真没货」。同一标的有多个可卖合约（不同 strike / 到期），叠仓本该换
+    合约；旧实现不排除已持仓 ⇒ 每次都选回同一个最优档、叠仓永远失败。页面工作台
+    不传该参数，行为不变。
     """
     p = params or PaperParams()
     if not chain or not spot or spot <= 0:
@@ -279,14 +293,25 @@ def rank_puts(chain: list[dict], spot: float, today: date,
                                net_yield_pct=round(y, 4))))
     # 降序、稳定：同分保持入参顺序 —— 与旧 pick_put 的「首个最大值」语义逐位一致
     out.sort(key=lambda t: (-t[0], t[1]))
+    if exclude_codes:
+        held = [t for t in out if str(t[2].get("code") or "") in exclude_codes]
+        if held and stats is not None:
+            # 计数口径：本来会通过过滤、只因已持仓被跳过的合约数（按调用累计）
+            stats["held_pass"] = int(stats.get("held_pass") or 0) + len(held)
+        out = [t for t in out if str(t[2].get("code") or "") not in exclude_codes]
     return [t[2] for t in out]
 
 
 def pick_put(chain: list[dict], spot: float, today: date,
              params: PaperParams | None = None,
-             stats: dict | None = None) -> dict | None:
-    """从链上选一张卖出 put。返回带 ``net_yield_pct`` 的候选 dict，无合适则 None。"""
-    ranked = rank_puts(chain, spot, today, params, stats)
+             stats: dict | None = None, *,
+             exclude_codes: set[str] | None = None) -> dict | None:
+    """从链上选一张卖出 put。返回带 ``net_yield_pct`` 的候选 dict，无合适则 None。
+
+    ``exclude_codes`` 见 ``rank_puts``：传入已有持仓的合约代码，叠仓时自动换下一个
+    合约（同一标的多档可卖），而不是反复选回同一档然后被「合约已有持仓」拒掉。
+    """
+    ranked = rank_puts(chain, spot, today, params, stats, exclude_codes=exclude_codes)
     return ranked[0] if ranked else None
 
 

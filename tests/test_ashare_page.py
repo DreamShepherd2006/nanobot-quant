@@ -39,7 +39,6 @@ def test_poll_failure_is_visible():
     """轮询失败不得静默：状态行要显式提示「显示的是上次状态」。"""
     assert "状态刷新失败" in _html()
 
-
 # ── 期权链 · IV 分位（5c）──────────────────────────────────
 
 def test_option_chain_section_wired():
@@ -108,3 +107,15 @@ def test_script_block_is_closed_exactly_once_and_last():
     assert html.count("</body>") == 1 and html.rstrip().endswith("</html>")
     # 唯一的闭合标签必须在启动段之后（在它之前出现 = 脚本被提前截断）
     assert html.index("</script") > html.index("setInterval(() => loadChain(false), 30000);")
+
+
+def test_paper_form_exposes_wave_gate():
+    """同浪门（max_per_wave）必须在页面可改。
+
+    背景（2026-12-02）：默认值由 1 改为 0（关闭），但持久化 config.json 里
+    还留着显式 1 —— 页面是唯一能改回 0 的入口，控件缺失就没法修正。
+    """
+    html = _html()
+    assert 'id="pp-wave"' in html
+    assert "max_per_wave ?? 0" in html          # 载入时回填生效值
+    assert "max_per_wave: Number($('pp-wave').value || 0)" in html   # 保存时提交

@@ -49,7 +49,7 @@ def test_config_defaults_are_off_and_510050_only():
     assert cfg["enabled"] is False
     assert cfg["symbols"] == ["510050.SH"]
     assert cfg["interval_s"] == 60
-    assert cfg["params"]["max_per_wave"] == 1
+    assert cfg["params"]["max_per_wave"] == 0   # 2026-12-02 默认关（同浪门）
 
 
 def test_config_rejects_unknown_symbol(_tmp_storage):
@@ -188,11 +188,13 @@ def test_round_wave_gate_blocks_second_open_same_symbol(monkeypatch):
     monkeypatch.setattr(pr.tp, "setup_by_session", lambda d: d)
 
     runner = pr.PaperRunner()
-    out1 = runner.do_round(pr.load_config())
+    cfg = pr.load_config()
+    cfg["params"]["max_per_wave"] = 1      # 本用例测同浪门机制本身（该门默认已关）
+    out1 = runner.do_round(cfg)
     assert any(a["action"] == "sell_open" for a in out1["actions"])
 
     # 第二根 bar 也到 9，但同一浪已开仓 → 只 SKIP
-    out2 = runner.do_round(pr.load_config())
+    out2 = runner.do_round(cfg)
     assert any(a["action"] == "skip" and "同浪" in a.get("reason", "")
                for a in out2["actions"])
     assert sum(1 for f in pr.ledger_of(pr.load_state()).fills
@@ -311,3 +313,24 @@ def test_default_config_has_gate_off(_tmp_storage):
 def test_invalid_ratio_rejected_on_save(_tmp_storage):
     with pytest.raises(ValueError):
         pr.save_config(params={"min_premium_ratio": 99})
+
+
+# ── 同浪门 max_per_wave（2026-12-02） ─────────────────────────
+
+def test_wave_gate_default_is_off(_tmp_storage):
+    assert pr.load_config()["params"]["max_per_wave"] == 0
+
+
+def test_wave_gate_save_zero_persists(_tmp_storage):
+    """持久化里旧的 1 必须能通过页面（save_config）改回 0。"""
+    pr.save_config(params={"max_per_wave": 1})
+    assert pr.load_config()["params"]["max_per_wave"] == 1
+    cfg = pr.save_config(params={"max_per_wave": 0})
+    assert cfg["params"]["max_per_wave"] == 0
+    assert pr.load_config()["params"]["max_per_wave"] == 0
+
+
+@pytest.mark.parametrize("bad", [-1, 11])
+def test_wave_gate_invalid_rejected(_tmp_storage, bad):
+    with pytest.raises(ValueError):
+        pr.save_config(params={"max_per_wave": bad})
