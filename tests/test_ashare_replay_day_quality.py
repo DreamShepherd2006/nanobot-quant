@@ -1,4 +1,4 @@
-"""回放口径 P1.1：日级「可成交」探针 + 三段窗口 + 空仓率分母。
+"""回放口径 P1.1：日级「可选档」探针 + 三段窗口 + 空仓率分母。
 
 背景（2026-11-30）
 ------------------
@@ -110,8 +110,8 @@ def test_window_splits_trading_days_into_tradable_and_not(dataset):
 
 def test_report_states_uncarvable_days_and_denominator_rule(dataset):
     md = _run(dataset)["markdown"]
-    assert "有效重叠区间（可成交）" in md
-    assert "不可成交：1 个交易日无期权行情" in md
+    assert "有效重叠区间（有期权行情）" in md
+    assert "无期权行情：1 个交易日" in md
     assert "不进循环效率分母" in md
 
 

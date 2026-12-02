@@ -27,8 +27,8 @@
 * 臂 A（默认）= 权利金回落 50% 买回 / DTE 强平（QMT v5_6 基线）；
 * 臂 B（``second_arm=true`` 才跑）= TD 高9 **且浮盈** 才买回 / DTE 强平（D 方案）。
 
-两臂持仓会分叉（B 拿得更久 → 额度门可能先拦住它），这正是策略层对照的意义，
-而不是只比一个「平仓函数」。**开关默认关**（新增选项一律默认关闭）。
+两臂持仓会分叉（A 靠 50% 止盈、B 靠高9 早退 ⇒ B 持有更短、额度门更少拦它），
+这正是策略层对照的意义，而不是只比一个「平仓函数」。**开关默认关**（新增选项一律默认关闭）。
 """
 
 from __future__ import annotations
@@ -472,7 +472,12 @@ def open_shorts_by_arm() -> dict[str, list[dict]]:
     return out
 
 def _now_ts(now: datetime | None = None) -> str:
-    return (now or datetime.now(CN)).strftime("%Y-%m-%dT%H:%M:%S")
+    """UTC 时间戳（带 Z，C201）——状态里的 created/updated/last_round 一律 UTC。
+
+    旧版按北京时间 naive 落盘、显示侧又没标时区，会被误读成 UTC；
+    现统一 UTC + 显式 Z，展示层按 UTC 显示（旧值无 Z 的按 CST 兼容换算）。
+    """
+    return (now or datetime.now(CN)).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _expiry_date(expiry: str) -> date | None:
@@ -749,7 +754,10 @@ class PaperRunner(LiveRunnerBase):
             if sig is None:
                 decisions[sym] = {"action": "no_signal", "ts": ts,
                                   "setup": prog["setup"], "cd": prog["cd"],
-                                  "need": _entry_need(prof)}
+                                  "need": _entry_need(prof),
+                                  # C205：带上 profile 的入场口径，页面才能把 cd13-only
+                                  # 标的显示成「CD 12/13」而不是「买9 0/9」（后者是误读）。
+                                  "signal": getattr(prof, "signal", "buy9")}
                 continue
             seen[sym] = dict(seen.get(sym) or {}, last_signal_ts=ts)
             spot = spots.get(sym) or 0.0
