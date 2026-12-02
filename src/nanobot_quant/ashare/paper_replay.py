@@ -44,6 +44,7 @@ import pandas as pd
 from nanobot_quant import credential_registry as creg
 from nanobot_quant.ashare import SIM_CAPITAL_BASELINE
 from nanobot_quant.ashare import option_chain as oc
+from nanobot_quant.ashare import modelb_forward as mf
 from nanobot_quant.ashare import paper_profiles as pp
 from nanobot_quant.ashare.exit_rules import DTE_BASES, dte_pair, trading_days_held
 from nanobot_quant.ashare.paper_ledger import PaperLedger
@@ -402,6 +403,7 @@ def _chain_delta(contracts: dict[str, dict], closes: dict[str, pd.Series],
 def run(etf: pd.DataFrame, contracts: dict[str, dict],
         closes: dict[str, pd.Series], *, underlying: str,
         initial: float, params: PaperParams, arm: str = "A",
+        states: list[tuple] | None = None,
         progress=None) -> dict:
     led = PaperLedger(initial_cash=initial, mult=params.mult,
                       fee_open=params.fee_open, fee_close=params.fee_close,
@@ -427,6 +429,11 @@ def run(etf: pd.DataFrame, contracts: dict[str, dict],
         eff = replace(eff, hold_n_days=HOLD_N_DEFAULT)
 
     engine = "base" if pp.needs_countdown(prof) else "futu"
+    # P3 状态过滤：状态序列由调用方用**全量** ETF 帧算好传进来（裁剪后的窗口
+    # 不足以预热 ADX14/EMA55）；未传时退回当前窗口（预热不足 ⇒ None ⇒ fail-open 计数）。
+    st_states = states if eff.state_filter else None
+    if eff.state_filter and st_states is None:
+        st_states = mf.states_from_1m(etf)
     etf = setup_by_session(etf, cmp_length=4, engine=engine)
     etf["prev_buy"] = etf["buy_setup_count"].shift(1).fillna(0)
     buy9 = (etf["buy_setup_count"] >= 9) & (etf["prev_buy"] < 9)
@@ -544,11 +551,22 @@ def run(etf: pd.DataFrame, contracts: dict[str, dict],
             dq["signal"].append(today.isoformat())
             ok_cnt, _ = can_open([s.to_dict() for s in led.shorts.values()],
                                  underlying, eff)
+            # P3 状态过滤：用截至决策时刻（bar 收盘 = dt+1min）的最后一根
+            # **已完成** 15m bar 状态；U = 趋势上行 ⇒ 不开新仓。
+            # 状态取不到（预热不足）fail-open 并计数 —— 不静默、也不假装生效。
+            st_state = None
+            if st_states is not None:
+                st_state = mf.state_at(
+                    st_states, int((t + timedelta(minutes=1)).strftime("%Y%m%d%H%M%S")))
             if not ok_cnt:
                 stats["block_quota"] += 1
             elif eff.max_per_wave and underlying in wave_done:
                 stats["block_wave"] += 1
+            elif st_state == mf.STATE_UP:
+                stats["block_state_u"] += 1
             else:
+                if st_states is not None and st_state is None:
+                    stats["state_na"] += 1
                 chain = _chain(t)
                 # G2 最小权利金门（min_premium_ratio>0 时生效）：被它拦掉的档位
                 # 不计入候选，但要把「是门槛拦的」与「市场真没货」分开——
@@ -661,12 +679,14 @@ def _summary(res: dict, params: PaperParams, arm: str = ARM_A,
         f"| 到期作废 | {st.get('settle_otm', 0)} |",
         f"| 拦：额度 | {st.get('block_quota', 0)} |",
         f"| 拦：同浪 | {st.get('block_wave', 0)} |",
+        f"| 拦：U 状态（ADX 上行）| {st.get('block_state_u', 0)} |",
         f"| 拦：同合约已持仓 | {st.get('block_dup_contract', 0)} |",
         f"| 拦：无合适合约 | {st.get('block_no_candidate', 0)} |",
         f"| 拦：权利金门槛（G2）| {st.get('block_prem', 0)} |",
         f"| 拦：资金不足 | {st.get('block_funds', 0)} |",
         f"| 拦：成交价非正 | {st.get('block_price', 0)} |",
         f"| 拦：开仓失败（其他）| {st.get('block_open_fail', 0)} |",
+        f"| 状态数据不足（fail-open）| {st.get('state_na', 0)} |",
         "",
     ]
     if st.get('hold_na'):
@@ -830,6 +850,7 @@ def run_replay(*, etf_csv: str, opt_dirs, contracts_csv: str,
                min_dte: int | None = None, max_dte: int | None = None,
                dte_basis: str | None = None,
                min_premium_ratio: float | None = None,
+               state_filter: bool | None = None,
                profile: str | None = None,
                profile_map: dict | None = None,
                start: str | None = None, end: str | None = None,
@@ -841,6 +862,8 @@ def run_replay(*, etf_csv: str, opt_dirs, contracts_csv: str,
     ``dte_basis``：``calendar``（默认，自然日，零行为变化）/ ``trading``
     （工作日近似，B1 研究基准）—— 只影响本次回放，不写回实时账本配置。
     ``min_premium_ratio``：G2 最小权利金门（净权利金 ÷ 往返成本 ≥ N）；留空/0 = 关。
+    ``state_filter``：P3 状态过滤（ADX14 三态里 U = 趋势上行时禁开新仓）；
+    留空 = ``PaperParams`` 默认（关）。只拦开仓，不动出场。
     ``profile``：标的 profile 名（见 :mod:`paper_profiles`）；留空 = 默认 profile，
     与 P1.6 之前完全一致。
     ``profile_map``：``{标的: profile 名}`` 绑定表（页面传持久化配置里的绑定）；
@@ -886,6 +909,8 @@ def run_replay(*, etf_csv: str, opt_dirs, contracts_csv: str,
             raise ValueError(
                 f"min_premium_ratio 须在 0–20（0 = 关，收到 {ratio!r}）")
         kwargs["min_premium_ratio"] = ratio
+    if state_filter is not None:
+        kwargs["state_filter"] = bool(state_filter)
     # 标的 ↔ profile 绑定：先铺持久化绑定表，再用本次显式 profile 覆盖本标的
     # （未知名在 PaperParams 构造时 fail-closed，不静默回退默认）。
     merged_pm: dict[str, str] = {}
@@ -928,6 +953,9 @@ def run_replay(*, etf_csv: str, opt_dirs, contracts_csv: str,
     etf, closes, s, e = _slice_days(etf_all, closes_all, start, end)
     if len(etf) < 20:
         raise ValueError(f"区间内 ETF 只有 {len(etf)} 根 1m bar，太短（至少 20）")
+    # P3 状态过滤：状态序列用**全量** ETF 帧算（裁剪后的窗口预热不足 ADX14/EMA55），
+    # 逐 bar 查表只为「截至当前时刻已完成的 15m bar」，不构成前视。
+    states = mf.states_from_1m(etf_all) if params.state_filter else None
 
     opt_first = min(x.index.min() for x in closes.values() if len(x))
     opt_last = max(x.index.max() for x in closes.values() if len(x))
@@ -965,7 +993,7 @@ def run_replay(*, etf_csv: str, opt_dirs, contracts_csv: str,
     for arm in arm_list:
         _prog("replay", 0, len(etf), arm)
         res = run(etf, contracts, closes, underlying=underlying, initial=initial,
-                  params=params, arm=arm,
+                  params=params, arm=arm, states=states,
                   progress=(lambda d, t, a: _prog("replay", d, t, a)) if progress else None)
         results[arm] = _arm_row(arm, res)
         md_parts.append(_summary(res, params, arm, window))
@@ -985,6 +1013,10 @@ def run_replay(*, etf_csv: str, opt_dirs, contracts_csv: str,
         " —— 该段买9 计入「拦：无合适合约」，**不进循环效率分母**",
         f"- 规则参数：止盈 {params.take_profit_pct:.0f}% · DTE 强平 ≤{params.force_close_dte} · "
         f"到期窗口 [{params.min_dte}, {params.max_dte}] · 每浪 {params.max_per_wave or '关'}",
+        ("- 状态过滤（P3）：**开** —— ADX14 三态里的 U（趋势上行）禁开新仓；"
+         "只拦 BUY，状态取截至决策时刻已完成的最后一根 15m bar"
+         if params.state_filter
+         else "- 状态过滤（P3）：关（ADX 状态不参与开仓判定）"),
         (f"- 标的 profile：**{prof.name}** — {prof.label}"
          f"（信号 {prof.signal} · 选档 {prof.pick_mode}"
          + (f" |Δ|{prof.delta_target:g}±{prof.delta_band:g}"
@@ -1082,6 +1114,7 @@ def _cell_row(sym: str, arm: str, row: dict, params: dict | None = None) -> dict
             "take_profit_pct": p.get("take_profit_pct"),
             "hold_n_days": hold_n,
             "min_premium_ratio": p.get("min_premium_ratio"),
+            "state_filter": bool(p.get("state_filter")),
             "max_per_wave": p.get("max_per_wave"),
             "profile": p.get("profile") or "default",
             "signal": p.get("signal"),
@@ -1143,8 +1176,8 @@ def _matrix_markdown(syms: list[str], per_symbol: dict, cells: list[dict],
              *[f"- {g}" for g in (guards if guards is not None else MATRIX_GUARDS)]]
     if len({json.dumps(v, sort_keys=True, ensure_ascii=False) for v in pbs.values()}) > 1:
         head += ["", "### 逐标的生效参数（各格规则不同，逐行核对）", "",
-                 "| 标的 | 选档 | Δ 目标±带宽 | 虚值% | DTE 窗口 | 强平 | 止盈 | 持有 N | 每浪 | 权利金比 | DTE 口径 |",
-                 "|:--|:--|:--|--:|:--|--:|--:|--:|--:|--:|:--|"]
+                 "| 标的 | 选档 | Δ 目标±带宽 | 虚值% | DTE 窗口 | 强平 | 止盈 | 持有 N | 每浪 | 权利金比 | 状态过滤 | DTE 口径 |",
+                 "|:--|:--|:--|--:|:--|--:|--:|--:|--:|--:|:--|:--|"]
         for sym in syms:
             p = pbs.get(sym) or {}
             hold = int(p.get("hold_n_days") or 0)
@@ -1155,7 +1188,8 @@ def _matrix_markdown(syms: list[str], per_symbol: dict, cells: list[dict],
                 f"{p.get('min_distance_pct')} | [{p.get('min_dte')}, {p.get('max_dte')}] | "
                 f"{p.get('force_close_dte')} | {p.get('take_profit_pct')}% | "
                 f"{hold} | {p.get('max_per_wave')} | "
-                f"{p.get('min_premium_ratio')} | {p.get('dte_basis')} |")
+                f"{p.get('min_premium_ratio')} | "
+                f"{'开' if p.get('state_filter') else '关'} | {p.get('dte_basis')} |")
     head += ["", ""]
     detail = []
     for sym in syms:
@@ -1168,6 +1202,7 @@ def run_matrix(*, cells, opt_dirs, contracts_csv, initial: float = DEFAULT_INITI
                arms: str = "both", tp: float | None = None, force_dte: int | None = None,
                min_dte: int | None = None, max_dte: int | None = None,
                dte_basis: str | None = None, min_premium_ratio: float | None = None,
+               state_filter: bool | None = None,
                profile: str | None = None,
                profile_map: dict | None = None,
                start: str | None = None, end: str | None = None,
@@ -1211,7 +1246,7 @@ def run_matrix(*, cells, opt_dirs, contracts_csv, initial: float = DEFAULT_INITI
             etf_csv=cell["etf_csv"], opt_dirs=opt_dirs, contracts_csv=contracts_csv,
             underlying=sym, initial=initial, arms=arms, tp=tp, force_dte=force_dte,
             min_dte=min_dte, max_dte=max_dte, dte_basis=dte_basis,
-            min_premium_ratio=min_premium_ratio,
+            min_premium_ratio=min_premium_ratio, state_filter=state_filter,
             profile=(cell.get("profile") or profile),
             profile_map=profile_map,
             start=start, end=end, progress=_prog)
@@ -1354,6 +1389,14 @@ def resolve_inputs(body: dict, *, root: str | Path | None = None,
             shared["min_premium_ratio"] = float(v)
         except (TypeError, ValueError):
             raise ValueError(f"min_premium_ratio 必须是数字（收到 {v!r}）")
+    v = body.get("state_filter")
+    if v not in (None, ""):
+        # 三态：留空 = 跟随 PaperParams 默认；"1"/"true"/"on" = 开；其余 = 关。
+        # 字符串 "false" 经 bool() 会变 True，故必须显式白名单解析。
+        if isinstance(v, str):
+            shared["state_filter"] = v.strip().lower() in {"1", "true", "yes", "on"}
+        else:
+            shared["state_filter"] = bool(v)
     db = body.get("dte_basis")
     if db not in (None, ""):
         db = str(db).strip().lower()
@@ -1609,6 +1652,8 @@ def main(argv: list[str] | None = None) -> int:
                     help="DTE 口径：calendar（默认，自然日）/ trading（工作日近似）")
     ap.add_argument("--prem", type=float, default=None,
                     help="G2 最小权利金倍数（净权利金 ÷ 往返成本）；0/留空 = 关")
+    ap.add_argument("--state-filter", action="store_true",
+                    help="P3 状态过滤：ADX14 三态里 U（趋势上行）禁开新仓；不带则关")
     ap.add_argument("--profile", default="",
                     help="标的 profile 名（留空 = 默认；可选：" +
                          " / ".join(pp.PROFILES) + "）")
@@ -1639,6 +1684,7 @@ def main(argv: list[str] | None = None) -> int:
             tp=a.tp, force_dte=a.force_dte, min_dte=a.min_dte, max_dte=a.max_dte,
             dte_basis=a.dte_basis,
             min_premium_ratio=a.prem,
+            state_filter=True if a.state_filter else None,
             profile=a.profile or None,
             profile_map=pmap or None,
             start=a.start or None, end=a.end or None,

@@ -44,6 +44,7 @@ from typing import Any
 
 from nanobot_quant import credential_registry as creg
 from nanobot_quant.ashare import contracts as ac
+from nanobot_quant.ashare import modelb_forward as mf
 from nanobot_quant.ashare import option_chain as oc
 from nanobot_quant.ashare import paper_ledger as pl
 from nanobot_quant.ashare import paper_profiles as pp
@@ -569,6 +570,8 @@ class PaperRunner(LiveRunnerBase):
         # ① 行情（每标的一次拉取，两臂共用同一份帧）
         frames: dict[str, Any] = {}
         spots: dict[str, float] = {}
+        live_states: dict[str, list] = {}
+        now_i = int(now.strftime("%Y%m%d%H%M%S"))
         for sym in cfg.get("symbols") or []:
             try:
                 df = tp.fetch_klines(bar="m1", n=BARS, symbol=sym)
@@ -583,6 +586,9 @@ class PaperRunner(LiveRunnerBase):
                     df = tp.setup_by_session(df)
                 frames[sym] = df
                 spots[sym] = float(df["close"].iloc[-1])
+                # P3 状态过滤：15m 缓存（只读）∪ 本轮帧 → 状态序列；关闭时不计算。
+                if params.state_filter:
+                    live_states[sym] = mf.states_for_live(sym, df)
                 out["symbols"][sym] = {"spot": round(spots[sym], 4),
                                        "setup": int(df["buy_setup_count"].iloc[-1]),
                                        "sell_setup": int(df["sell_setup_count"].iloc[-1])}
@@ -598,7 +604,8 @@ class PaperRunner(LiveRunnerBase):
             led = pl.PaperLedger.from_state(lstate)
             sync_ledger_fees(led, params)
             r = self._run_arm(arm, led, meta, params, frames, spots,
-                              qcache, chains, today, after_close, ts)
+                              qcache, chains, today, after_close, ts,
+                              live_states=live_states, now_i=now_i)
             _store_arm(st, arm, led, meta)
             out["arms"][arm] = r
             out["actions"].extend(r.get("actions") or [])
@@ -625,7 +632,8 @@ class PaperRunner(LiveRunnerBase):
     # ── 单臂 ──
     def _run_arm(self, arm: str, led: pl.PaperLedger, meta: dict, params,
                  frames: dict, spots: dict, qcache: dict, chains: dict,
-                 today: date, after_close: bool, ts: str) -> dict:
+                 today: date, after_close: bool, ts: str, *,
+                 live_states: dict | None = None, now_i: int = 0) -> dict:
         """单臂一轮：mark → 出场 → 同浪清理 → 入场。两臂只差出场判定。"""
         out: dict[str, Any] = {"arm": arm, "label": ps.ARM_LABELS.get(arm, arm),
                                "actions": [], "equity": None, "open": 0,
@@ -737,6 +745,16 @@ class PaperRunner(LiveRunnerBase):
                 _reject("quota", sym, why, **prog)
                 continue
             seen[sym] = dict(seen.get(sym) or {}, last_attempt_ts=ts)
+            # P3 状态过滤：只拦新开仓；只看「截至当前时刻已完成」的最后一根 15m bar。
+            # 状态取不到（缓存/帧都不足以预热）⇒ fail-open 并计 state_na，不静默。
+            if eff.state_filter:
+                st_state = mf.state_at((live_states or {}).get(sym) or [], now_i)
+                if st_state == mf.STATE_UP:
+                    _reject("state_u", sym, "状态过滤：ADX=U（趋势上行）禁开新仓", **prog)
+                    continue
+                if st_state is None:
+                    _reject("state_na", sym, "状态过滤：状态数据不足（预热未完成）· fail-open",
+                            **prog)
             chain = None if pp.needs_delta(prof) else chains.get(sym)
             if chain is None:
                 chain = self._chain(sym, spot, today, qcache,
