@@ -368,10 +368,15 @@ def test_resolve_inputs_binds_profile_map(dataset):
                               root=dataset["root"],
                               profile_map={"588000.SH": "high_vol_cd13"})
     assert out2["profile_map"] == {"510050.SH": "b1a"}
-    # 未回放标的 / 未知名 profile 一律 fail-closed，不静默忽略
-    with pytest.raises(ValueError, match="未回放"):
+    # C208：未回放的标的不是错误（绑定表是全场一份的），只在结果里显式标出、
+    # 绑定本身保留不动；拼错的键（不是 510050.SH 形态）/ 未知名 profile 仍 fail-closed
+    out3 = prp.resolve_inputs(body, root=dataset["root"],
+                              profile_map={"000001.SZ": "b1a"})
+    assert out3.get("profile_map", {}) == {}
+    assert out3["profile_ignored"] == {"000001.SZ": "b1a"}
+    with pytest.raises(ValueError, match=r"510050\.SH 形式"):
         prp.resolve_inputs(body, root=dataset["root"],
-                           profile_map={"000001.SZ": "b1a"})
+                           profile_map={"588000": "b1a"})
     with pytest.raises(ValueError, match="未知 profile"):
         prp.resolve_inputs(body, root=dataset["root"],
                            profile_map={"588000.SH": "nope"})
