@@ -586,7 +586,7 @@ function renderPaperArms(j) {
   html += '</tbody></table>';
   html += '<div class="hint" style="margin-top:4px">两臂共用同一份行情与同一套入场、选档规则，<b>只差止盈条件</b> —— '
         + 'A = 权利金回落 50%；B = TD 高9 且浮盈。DTE ≤ 5 强平两臂都保留（时间维度退出，不是止损）。'
-        + '持仓会分叉（B 拿得更久 → 额度门可能先拦住它），这是策略层对照、不是单函数对照。'
+        + '持仓会分叉（A 靠 50% 止盈、B 靠高9 早退 ⇒ B 持有更短、额度门更少拦它），这是策略层对照、不是单函数对照。'
         + '胜率 = 已平仓单中 realized > 0 的占比（按笔，不按张）。'
         + '实时账本只跑 A/B 两臂；臂 C（固定持有 5 个交易日）需逐交易日计数，只在历史回放里提供。</div>';
   $('pp-arms').innerHTML = html;
@@ -605,7 +605,7 @@ function renderPaperWhy(j) {
   if (!el) return;
   const lr = j.last_round || {};
   if (lr.in_session === false) {
-    el.innerHTML = '最近一轮：<b>非交易时段</b>待命（上次执行 ' + (lr.ts || '—') + '）';
+    el.innerHTML = '最近一轮：<b>非交易时段</b>待命（上次执行 ' + _utcTs(lr.ts) + '）';
     return;
   }
   if (!lr.ts) { el.textContent = '最近一轮判定：循环尚未跑过'; return; }
@@ -626,8 +626,16 @@ function renderPaperWhy(j) {
         const rsn = (x.reason && x.reason !== lab) ? '（' + x.reason + '）' : '';
         s = '<span class="bad">拦：' + lab + rsn + '</span>';
       } else {
-        s = '无信号（买9 ' + (x.setup ?? '—') + '/' + (x.need ?? 9)
-          + (x.cd ? '，CD ' + x.cd + '/13' : '') + '）';
+        // C205：no_signal 文案必须跟随 profile 的入场口径 —— cd13-only 标的显示「CD 12/13」，
+        // 不能一律写「买9 0/9」（那是误读，不是信号进度）。
+        const sg = x.signal || 'buy9';
+        if (sg === 'cd13') {
+          s = '无信号（CD ' + (x.cd ?? 0) + '/' + (x.need ?? 13) + '）';
+        } else if (sg === 'buy9_or_cd13') {
+          s = '无信号（买9 ' + (x.setup ?? '—') + '/9，CD ' + (x.cd ?? 0) + '/13）';
+        } else {
+          s = '无信号（买9 ' + (x.setup ?? '—') + '/' + (x.need ?? 9) + '）';
+        }
       }
       const sv = seen[sym] || {};
       const ex = [];
@@ -640,7 +648,8 @@ function renderPaperWhy(j) {
     blocks.push('<div style="margin-top:2px"><b>臂 ' + a + '</b>　拦因：' + (codes.join('　') || '无')
       + '<div style="margin-left:14px">' + (rows.join('<br>') || '<span class="hint">本轮无判定</span>') + '</div></div>');
   });
-  el.innerHTML = '<div style="margin-bottom:2px">最近一轮判定（' + lr.ts + ' · 每标的一条）：</div>'
+  el.innerHTML = '<div style="margin-bottom:2px">最近一轮判定（' + _utcTs(lr.ts)
+    + ' · 每标的一条 · 时刻均为 UTC）：</div>'
     + blocks.join('');
 }
 
@@ -943,6 +952,18 @@ function rpFillsTable(fills, limit) {
   return h + '</tbody></table>';
 }
 
+// C201：时间戳统一按 UTC 展示。新值带 Z（UTC）；旧值（CST naive）按 +08:00 换算后也转 UTC，
+// 两类都输出「YYYY-MM-DD HH:MM UTC」——不允许把本地时间袼上 UTC 标签。
+function _utcTs(s) {
+  if (!s) return '—';
+  const t = String(s);
+  let d;
+  if (/Z$|[+-]\d{2}:?\d{2}$/.test(t)) d = new Date(t);
+  else d = new Date(t + '+08:00');
+  if (isNaN(d.getTime())) return t;
+  return d.toISOString().slice(0, 16).replace('T', ' ') + ' UTC';
+}
+
 function rpNumOrDash(v, d) {
   if (v === null || v === undefined || v === '') return '—';
   const n = Number(v);
@@ -953,7 +974,7 @@ function renderMatrixResult(p) {
   const mx = p.matrix || {};
   const inp = p.input || {};
   const cells = mx.cells || [];
-  let h = '<div class="hint">' + String(p.created || '').replace('T', ' ').slice(0, 19)
+  let h = '<div class="hint">' + _utcTs(p.created)
     + ' · 矩阵 ' + (mx.symbols || []).length + ' 标的 × ' + (mx.arms || []).length + ' 臂 = '
     + cells.length + ' 格 · 初始资金 ' + rpMoney(inp.initial) + '（每格独立起步）</div>';
   if ((p.guards || []).length) {
@@ -962,7 +983,7 @@ function renderMatrixResult(p) {
   }
   h += '<table><thead><tr><th class="l">标的</th><th class="l">臂</th><th>净值</th><th>收益率</th>'
     + '<th>已实现</th><th>未实现</th><th>成交</th><th>平仓</th><th>胜率</th>'
-    + '<th>可成交日</th><th>空仓率</th><th>一致性</th></tr></thead><tbody>';
+    + '<th>可选档日</th><th>空仓率</th><th>一致性</th></tr></thead><tbody>';
   cells.forEach(c => {
     const armTxt = c.arm + ' · ' + (c.label || '')
       + (c.arm_effective && c.arm_effective !== c.arm ? '（实走 ' + c.arm_effective + '）' : '');
@@ -977,7 +998,7 @@ function renderMatrixResult(p) {
   });
   h += '</tbody></table>';
   h += '<div class="hint" style="margin-top:4px">格与格之间不可相加 / 平均 / 合并；'
-    + '样本量看「可成交日 / 成交·平仓」，未达门槛只读方向。下方每标的折叠区是完整明细。</div>';
+    + '样本量看「可选档日 / 成交·平仓」，未达门槛只读方向。下方每标的折叠区是完整明细。</div>';
   Object.keys(p.per_symbol || {}).forEach(sym => {
     h += '<details style="margin-top:10px"><summary class="hint" style="cursor:pointer">'
       + sym + ' 明细（各臂成交 / 循环效率）</summary><div data-sym="' + sym + '"></div></details>';
@@ -993,15 +1014,15 @@ function renderMatrixResult(p) {
 function renderSingleBlock(p) {
   const w = p.data_window || {};
   const inp = p.input || {};
-  let h = '<div class="hint">' + String(p.created || '').replace('T', ' ').slice(0, 19)
+  let h = '<div class="hint">' + _utcTs(p.created)
     + ' · ' + (inp.underlying || '') + ' · 回放区间 ' + (w.etf_first || '—') + ' ~ ' + (w.etf_last || '—')
     + '（' + (w.etf_bars || 0) + ' 根 1m' + (w.etf_days ? ' · ' + w.etf_days + ' 个交易日' : '') + '）'
     + ' · 期权覆盖 ' + (w.opt_first || '—') + ' ~ ' + (w.opt_last || '—')
     + ' · 有效重叠 ' + (w.overlap_first || '—') + ' ~ ' + (w.overlap_last || '—')
-    + (w.overlap_days ? '（' + w.overlap_days + ' 个可成交交易日）' : '') + '</div>';
+    + (w.overlap_days ? '（' + w.overlap_days + ' 个有期权行情交易日）' : '') + '</div>';
   if (w.no_option_days) {
-    h += '<div class="hint warn" style="margin-top:4px">不可成交：' + w.no_option_days
-      + ' 个交易日无期权行情（前 ' + (w.no_option_pre_days || 0) + ' 天 / 后 '
+    h += '<div class="hint warn" style="margin-top:4px">无期权行情：' + w.no_option_days
+      + ' 个交易日（前 ' + (w.no_option_pre_days || 0) + ' 天 / 后 '
       + (w.no_option_post_days || 0) + ' 天）—— 该段买9 计入「拦：无合适合约」，'
       + '不进循环效率分母。</div>';
   }
@@ -1013,6 +1034,20 @@ function renderSingleBlock(p) {
     h += '<div class="hint warn" style="margin-top:4px">profile_map 忽略本次未回放的标的：'
       + ignKeys.map(k => '<code>' + k + '</code>=' + inp.profile_ignored[k]).join('、')
       + '（绑定已保存，本次不生效，不报错）</div>';
+  }
+  // C207：敲入门状态必须显式可见（开/关都写），否则「没看到敲入」会被误读成「没启用」。
+  const _knArms = Object.keys(p.arms || {}).filter(k => (p.arms[k].knock || {}).enabled);
+  if (_knArms.length) {
+    h += '<div class="hint" style="margin-top:4px">敲入门（B2）：<b>开</b> —— '
+      + _knArms.map(k => {
+        const kn = p.arms[k].knock || {}, ev = kn.events || [];
+        const nk = ev.filter(e => e.state === 'knocked').length;
+        const nr = ev.filter(e => e.state === 'recovered').length;
+        return '臂 ' + k + '：敲入 ' + nk + ' / 收复 ' + nr + ' / 推进 ' + (kn.bars || 0)
+          + ' bars（当前 ' + (kn.state || '—') + '）';
+      }).join('；') + '</div>';
+  } else {
+    h += '<div class="hint" style="margin-top:4px">敲入门（B2）：关（未启用）</div>';
   }
   h += rpKpiTable(p.arms);
   Object.keys(p.arms || {}).forEach(k => {
@@ -1035,7 +1070,7 @@ function renderSingleBlock(p) {
         + ' · 担保占用 ' + rpMoney(cyc.collateral_days) + ' 元·天'
         + ' · 空仓 ' + (cyc.idle_days || 0) + ' 天'
         + (cyc.eligible_days === null || cyc.eligible_days === undefined ? ''
-          : '（可成交日 ' + cyc.eligible_days + ' 天中空仓 ' + (cyc.idle_days_eligible || 0)
+          : '（可选档日 ' + cyc.eligible_days + ' 天中空仓 ' + (cyc.idle_days_eligible || 0)
             + ' 天' + (cyc.idle_rate_eligible_pct === null || cyc.idle_rate_eligible_pct === undefined
               ? '' : ' · ' + cyc.idle_rate_eligible_pct + '%') + '）')
         + (cyc.prem_gate_days ? ' · 权利金门槛拦掉 ' + cyc.prem_gate_days + ' 天（G2）' : '')
@@ -1080,7 +1115,7 @@ function rpFillHistory(list, preferId) {
       ? armKeys.map(k => k + ' ' + rpPct(arms[k].return_pct)).join(' / ')
       : ('矩阵 ' + (r.cells || 0) + ' 格');
     o.value = r.run_id;
-    o.textContent = String(r.created || '').replace('T', ' ').slice(0, 19) + ' · ' + (r.underlying || '')
+    o.textContent = _utcTs(r.created) + ' · ' + (r.underlying || '')
       + ' · ' + armTxt;
     sel.appendChild(o);
   });

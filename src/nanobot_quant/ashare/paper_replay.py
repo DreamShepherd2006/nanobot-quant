@@ -36,7 +36,7 @@ import time
 import uuid
 from collections import defaultdict
 from dataclasses import fields as dc_fields, replace
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import pandas as pd
@@ -105,7 +105,8 @@ def data_root() -> Path:
 
 
 def _now_iso() -> str:
-    return datetime.now().astimezone().isoformat(timespec="seconds")
+    """UTC 时间戳（带 Z，C201）——回放结果 created 一律 UTC，页面按 UTC 显示。"""
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _atomic_write_json(path: Path, payload: dict) -> None:
@@ -363,7 +364,7 @@ def _chain_at(puts: dict[str, dict], closes: dict[str, pd.Series],
               t: datetime) -> list[dict]:
     """某一时刻的 put 链（``bid`` 用 1m close 代理）。
 
-    买入选档与日级「可成交」探针共用这一处构造 —— 两处各写一套必然漂移
+    买入选档与日级「可选档」探针共用这一处构造 —— 两处各写一套必然漂移
     （展示/度量与执行同源是本项目硬规矩）。
     """
     out: list[dict] = []
@@ -459,7 +460,7 @@ def run(etf: pd.DataFrame, contracts: dict[str, dict],
     knock_events: list[dict] = []
     stats = defaultdict(int)
     daily: list[dict] = []
-    # 日级「可成交」探针（2026-11-30）：每日收盘时看链上是否真有合规候选。
+    # 日级「可选档」探针（2026-11-30）：每日收盘时看链上是否真有合规候选。
     # 只读、不建仓、不改账本 —— 用来把「无期权行情 / 无合规候选 / 空仓」三件事分开，
     # 否则期权数据覆盖之前的日子会被算成「拦：无合适合约」，空仓率也被抬到接近 100%。
     dq: dict[str, list[str]] = {"eligible": [], "no_candidate": [],
@@ -648,7 +649,7 @@ def run(etf: pd.DataFrame, contracts: dict[str, dict],
             if not chain_probe:
                 dq["no_option"].append(day_s)
             elif pick_put(chain_probe, spot, today, eff, stats=g2p) is None:
-                # 把「因 G2 权利金门槛而无候选」单独分类：门开时这些天不算可成交日，
+                # 把「因 G2 权利金门槛而无候选」单独分类：门开时这些天不算可选档日，
                 # 但必须在报告里看得见，不能静默变成「这市场没货」。
                 if g2p.get("prem_gate"):
                     dq["prem_gate"].append(day_s)
@@ -761,11 +762,11 @@ def _summary(res: dict, params: PaperParams, arm: str = ARM_A,
         if cyc.get("eligible_days") is not None:
             # 分母口径（2026-11-30）：空仓率只算「存在合规候选」的交易日
             lines += [
-                f"- 可成交日（存在合规候选）：{cyc['eligible_days']} 天"
+                f"- 可选档日（存在合规候选）：{cyc['eligible_days']} 天"
                 f" · 无合规候选：{cyc.get('no_candidate_days')} 天"
                 f" · 权利金门槛拦掉（G2）：{cyc.get('prem_gate_days') or 0} 天"
                 f" · 无期权行情：{cyc.get('no_option_days')} 天",
-                f"- 可成交日内空仓：{cyc.get('idle_days_eligible')} / {cyc['eligible_days']} 天"
+                f"- 可选档日内空仓：{cyc.get('idle_days_eligible')} / {cyc['eligible_days']} 天"
                 f"（{_n(cyc.get('idle_rate_eligible_pct'))}%）",
                 f"- 有买9 信号的交易日：{cyc.get('signal_days')} 天",
             ]
@@ -804,7 +805,7 @@ CAVEATS = [
 MATRIX_GUARDS = (
     "逐格独立：每个（标的 × 臂）自建账本、各自从同一初始资金起步，互不影响。",
     "不得相加、不得跨臂平均、不得跨标的合并——格与格之间不是同一个账户。",
-    "每格样本量不同（成交 / 平仓笔数、可成交日），样本未达门槛时只能读方向，不能当收益结论。",
+    "每格样本量不同（成交 / 平仓笔数、可选档日），样本未达门槛时只能读方向，不能当收益结论。",
     "机制验收阶段：只验证链路与可观测性，不做参数裁决（哪条臂 / 什么参数留到参数优化阶段）。",
 )
 
@@ -1017,7 +1018,7 @@ def run_replay(*, etf_csv: str, opt_dirs, contracts_csv: str,
         "overlap_first": max(etf["dt"].iloc[0], opt_first).strftime("%Y-%m-%d %H:%M"),
         "overlap_last": min(etf["dt"].iloc[-1], opt_last).strftime("%Y-%m-%d %H:%M"),
     }
-    # 交易日级三段拆分（2026-11-30）：把「没有期权行情」的日子从可成交日里剔出去，
+    # 交易日级三段拆分（2026-11-30）：把「没有期权行情」的日子从可选档日里剔出去，
     # 否则它们会被算成「拦：无合适合约」、还会把空仓率抬到接近 100%。
     etf_days = sorted({d.date() for d in etf["dt"]})
     overlap_days = [d for d in etf_days if opt_first.date() <= d <= opt_last.date()]
@@ -1054,9 +1055,9 @@ def run_replay(*, etf_csv: str, opt_dirs, contracts_csv: str,
         f"{window['etf_days']} 个交易日）",
         f"- 期权行情覆盖：{window['opt_first']} ~ {window['opt_last']}"
         f"（{window['opt_codes']} 个 put 合约有行情）",
-        f"- 有效重叠区间（可成交）：**{window['overlap_first']} ~ {window['overlap_last']}**"
+        f"- 有效重叠区间（有期权行情）：**{window['overlap_first']} ~ {window['overlap_last']}**"
         f"，共 {window['overlap_days']} 个交易日",
-        f"- 不可成交：{window['no_option_days']} 个交易日无期权行情"
+        f"- 无期权行情：{window['no_option_days']} 个交易日"
         f"（前 {window['no_option_pre_days']} 天 / 后 {window['no_option_post_days']} 天）"
         " —— 该段买9 计入「拦：无合适合约」，**不进循环效率分母**",
         f"- 规则参数：止盈 {params.take_profit_pct:.0f}% · DTE 强平 ≤{params.force_close_dte} · "
@@ -1070,6 +1071,7 @@ def run_replay(*, etf_csv: str, opt_dirs, contracts_csv: str,
          + (f" |Δ|{prof.delta_target:g}±{prof.delta_band:g}"
             if prof.pick_mode == "delta" else "")
          + (" · 到期接货（不执行 DTE 强平）" if prof.accept_assignment else "") + "）"),
+        *_knock_head(results, arm_list),
         (f"- G2 最小权利金门：**≥ {params.min_premium_ratio:g}× 往返成本**"
          f"（往返成本 {params.round_trip_cost:.2f} 元/张 = 往返费 {params.fee_round_trip:.2f} + 2 tick）"
          if float(params.min_premium_ratio or 0) > 0
@@ -1179,6 +1181,26 @@ def _cell_row(sym: str, arm: str, row: dict, params: dict | None = None) -> dict
     }
 
 
+def _knock_head(arms: dict, arm_list: list) -> list[str]:
+    """B2 敲入门状态行（C207）——开/关都显式写出来，避免「没看到」被当成「没启用」。
+
+    行带臂名：敲入门虽按标的生效，但状态推进依赖各臂自己的持仓（障碍 = 最早一批
+    strike），两臂完全可能不同，所以逐臂列而不是取一个代表。
+    """
+    rows = [(a, (arms.get(a) or {}).get("knock") or {}) for a in arm_list]
+    if not any(k.get("enabled") for _, k in rows):
+        return ["- 敲入门（B2）：关（未启用）"]
+    parts = []
+    for a, k in rows:
+        ev = k.get("events") or []
+        n_kn = sum(1 for e in ev if e.get("state") == "knocked")
+        n_rc = sum(1 for e in ev if e.get("state") == "recovered")
+        tail = "，事件已截断至 200 条" if len(ev) >= 200 else ""
+        parts.append(f"臂 {a}：敲入 {n_kn} / 收复 {n_rc} / 推进 {k.get('bars', 0)} bars"
+                     f"（当前 {k.get('state') or '—'}{tail}）")
+    return ["- 敲入门（B2）：**开** —— " + "；".join(parts)]
+
+
 def _matrix_markdown(syms: list[str], per_symbol: dict, cells: list[dict],
                      arm_list: list[str], params: PaperParams, initial: float,
                      params_by_sym: dict | None = None,
@@ -1208,7 +1230,7 @@ def _matrix_markdown(syms: list[str], per_symbol: dict, cells: list[dict],
         f"敲入门 {'开' if _e('knock_in_filter', params.knock_in_filter) else '关'}",
         "",
         "## 矩阵（逐格独立）", "",
-        "| 标的 | 臂 | profile | 净值 | 收益率 | 已实现 | 未实现 | 成交 | 平仓 | 胜率 | 可成交日 | 空仓率 | 一致性 |",
+        "| 标的 | 臂 | profile | 净值 | 收益率 | 已实现 | 未实现 | 成交 | 平仓 | 胜率 | 可选档日 | 空仓率 | 一致性 |",
         "|:--|:--|:--|--:|--:|--:|--:|--:|--:|--:|--:|--:|:--|",
     ]
     for c in cells:
@@ -1223,13 +1245,19 @@ def _matrix_markdown(syms: list[str], per_symbol: dict, cells: list[dict],
             f"{_dash(c['idle_rate_eligible_pct'], '{:.2f}%')} | "
             f"{'✅' if c['consistency_ok'] else '❌'} |")
     head += ["", "## 逐标的区间与覆盖", "",
-             "| 标的 | ETF 区间 | 1m 根数 | 期权覆盖 | 有效重叠 | 可成交日 |",
+             "| 标的 | ETF 区间 | 1m 根数 | 期权覆盖 | 有效重叠 | 有期权行情日 |",
              "|:--|:--|--:|:--|:--|--:|"]
     for sym in syms:
         w = per_symbol[sym]["data_window"]
         head.append(f"| {sym} | {w['etf_first']} ~ {w['etf_last']} | {w['etf_bars']} | "
                     f"{w['opt_first']} ~ {w['opt_last']} | "
                     f"{w['overlap_first']} ~ {w['overlap_last']} | {_dash(w.get('overlap_days'))} |")
+    head += ["", "## B2 敲入门状态", ""]
+    for sym in syms:
+        _ps = per_symbol.get(sym) or {}
+        _arms = _ps.get("arms") or {}
+        for _line in _knock_head(_arms, list(_arms)):
+            head.append(f"- {sym}：{_line.lstrip('- ')}")
     head += ["", "## 读法与限制（逐格读数前必看）", "",
              *[f"- {g}" for g in (guards if guards is not None else MATRIX_GUARDS)]]
     if len({json.dumps(v, sort_keys=True, ensure_ascii=False) for v in pbs.values()}) > 1:
