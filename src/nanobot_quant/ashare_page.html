@@ -99,7 +99,7 @@
     <div class="fld" title="同浪门：某标的一次持仓周期内最多开几张；0 = 关（默认），>0 时该标的有在仓即禁止再开、把同标的并发压到 1 张——关掉后「单标的最大张数」才真正生效。只拦新开仓，不动出场。">每浪每标的上限（0=关）<input type="number" id="pp-wave" min="0" max="10" step="1"></div>
     <label class="chk" title="P3 状态过滤：ADX14（15m，滞回 25 进/18 出）+ EMA55 斜率定 U/D/R，U（趋势上行）时禁开新仓；只拦开仓、不动出场。默认关。状态序列 = 记录器 15m 缓存（只读）+ 本轮 1m 帧；缓存未预热时 fail-open 并计「状态数据不足」，不静默。"><input type="checkbox" id="pp-state"> 状态过滤（ADX=U 禁开）</label>
     <label class="chk" title="B2 敲入门（C203）：ETF 1m bar 的 low 跌破「最早未平批次行权价」= 敲入；之后 close 回到障碍上方 = 已收复，两者本浪内都不再开新卖 Put，直到该标的全部空仓才清零。只拦新开仓，止盈/高9/DTE 强平/到期结算不受影响。默认关。"><input type="checkbox" id="pp-knock"> 敲入门（B2 停新仓）</label>
-    <div class="fld" title="标的=profile 名，多个用逗号分隔，如 510050.SH=rent_low_vol, 588000.SH=high_vol_cd13；留空 = 全部走默认 profile。标的名必须在标的池内，否则保存时会报错。">标的 profile 绑定<input type="text" id="pp-profiles" size="34" placeholder="例：510050.SH=b1a（留空 = 全部走默认）"></div>
+    <div class="fld" title="标的=profile 名，多个用逗号分隔，如 510050.SH=rent_low_vol, 588000.SH=high_vol_cd13；留空 = 全部走默认 profile。标的名必须是支持标的池内的标的（否则保存时报错，拼错会被拦）；已绑定但当前未勾选的标的会保留、只是本次不生效（页面下方会标出）。">标的 profile 绑定<input type="text" id="pp-profiles" size="34" placeholder="例：510050.SH=b1a（留空 = 全部走默认）"></div>
     <button id="pp-save">保存并应用</button>
     <button class="ghost" id="pp-round">立即跑一轮</button>
     <button class="ghost" id="pp-reset">重置账本</button>
@@ -703,7 +703,12 @@ function renderProfiles(j) {
     const exit = (p.accept_assignment ? '到期接货（无 DTE 强平）' : '规则 ' + (p.rules || []).join('+'));
     return '<code>' + p.symbol + '</code> → ' + p.profile + '（' + p.signal + ' · '
       + pick + ' · DTE[' + p.min_dte + ',' + p.max_dte + '] · ' + exit + '）';
-  }).join('　');
+  }).join('　')
+    + ((j.profile_ignored || []).length
+      ? '<br><span class="hint">已保存、当前标的池未勾选（不生效、也不清空）：'
+        + (j.profile_ignored || []).map(x => '<code>' + x.symbol + '</code>=' + x.profile).join('、')
+        + '</span>'
+      : '');
 }
 
 async function pollPaper() {
@@ -1002,6 +1007,12 @@ function renderSingleBlock(p) {
   }
   if ((w.notes || []).length) {
     h += '<div class="hint warn" style="margin-top:4px">' + w.notes.join('<br>') + '</div>';
+  }
+  const ignKeys = Object.keys(inp.profile_ignored || {});
+  if (ignKeys.length) {
+    h += '<div class="hint warn" style="margin-top:4px">profile_map 忽略本次未回放的标的：'
+      + ignKeys.map(k => '<code>' + k + '</code>=' + inp.profile_ignored[k]).join('、')
+      + '（绑定已保存，本次不生效，不报错）</div>';
   }
   h += rpKpiTable(p.arms);
   Object.keys(p.arms || {}).forEach(k => {

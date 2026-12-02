@@ -888,6 +888,7 @@ def run_replay(*, etf_csv: str, opt_dirs, contracts_csv: str,
                knock_in_filter: bool | None = None,
                profile: str | None = None,
                profile_map: dict | None = None,
+               profile_ignored: dict | None = None,
                start: str | None = None, end: str | None = None,
                progress=None) -> dict:
     """高层入口：校验 → 载入 → 裁剪 → 跑臂 → 结构化结果 + markdown。
@@ -958,14 +959,21 @@ def run_replay(*, etf_csv: str, opt_dirs, contracts_csv: str,
         for _k, _v in profile_map.items():
             _ks, _vs = str(_k).strip().upper(), str(_v).strip()
             if _ks and _vs and _vs != "default":
+                if not re.match(r"^\d{6}\.[A-Z]{2}$", _ks):
+                    raise ValueError(f"profile_map 的键应为 510050.SH 形式（收到 {_ks!r}）")
                 merged_pm[_ks] = _vs
     elif profile_map not in (None, ""):
         raise ValueError(
             f"profile_map 必须是 {{标的: profile 名}} 字典（收到 {type(profile_map).__name__}）")
     if profile:
         merged_pm[str(underlying).strip().upper()] = str(profile)
-    if merged_pm:
-        kwargs["profile_map"] = merged_pm
+    # 只把本次标的的绑定交给 PaperParams（其它标的的绑定不参与计算），
+    # 未回放的绑定写进 payload 并在 CLI 侧提示（C208，不静默忽略）。
+    _sym_key = str(underlying).strip().upper()
+    used_pm = {k: v for k, v in merged_pm.items() if k == _sym_key}
+    pm_ignored = {k: v for k, v in merged_pm.items() if k != _sym_key}
+    if used_pm:
+        kwargs["profile_map"] = used_pm
     params = PaperParams(**kwargs)
     prof = pp.profile_of(underlying, params)
 
@@ -1073,6 +1081,11 @@ def run_replay(*, etf_csv: str, opt_dirs, contracts_csv: str,
     ]
     if notes:
         head += ["## ⚠ 数据窗口提示", ""] + [f"- {n}" for n in notes] + [""]
+    _pm_ign = {**(profile_ignored or {}), **pm_ignored}
+    if _pm_ign:
+        head.insert(len(head) - 1,
+                    "- profile_map 未回放的标的（已保存、本次不生效）："
+                    + "、".join(f"{k}={v}" for k, v in sorted(_pm_ign.items())))
     if ARM_C in arm_list:
         head.insert(len(head) - 1,
                     f"- 臂 C（固定持有）：持有满 **{int(params.hold_n_days or HOLD_N_DEFAULT)} "
@@ -1109,6 +1122,8 @@ def run_replay(*, etf_csv: str, opt_dirs, contracts_csv: str,
             "start": start or "",
             "end": end or "",
             "params": {f.name: getattr(params, f.name) for f in dc_fields(params)},
+            "profile_map": used_pm,
+            "profile_ignored": {**(profile_ignored or {}), **pm_ignored},
         },
         "data_window": window,
         "arms": results,
@@ -1249,6 +1264,7 @@ def run_matrix(*, cells, opt_dirs, contracts_csv, initial: float = DEFAULT_INITI
                knock_in_filter: bool | None = None,
                profile: str | None = None,
                profile_map: dict | None = None,
+               profile_ignored: dict | None = None,
                start: str | None = None, end: str | None = None,
                progress=None) -> dict:
     """B1-A 评估矩阵：一次跑完「标的 × 臂」的全部格，逐格独立输出。
@@ -1301,6 +1317,15 @@ def run_matrix(*, cells, opt_dirs, contracts_csv, initial: float = DEFAULT_INITI
             rec["profile"] = str(cell.get("profile"))
         cells_in.append(rec)
 
+    # profile_map 里绑定、但本次未回放的标的（C208）：不应用、也不报错，
+    # 但必须显式标出来（写进 payload + 矩阵读数提示），不静默忽略。
+    pm_ignored = ({str(k).strip().upper(): str(v).strip()
+                   for k, v in profile_map.items()
+                   if str(k).strip().upper() not in set(syms)}
+                  if isinstance(profile_map, dict) else {})
+    # resolve_inputs 已算过一份（它知道本次回放的全集），合并进来不丢失
+    pm_ignored = {**(profile_ignored or {}), **pm_ignored}
+
     params_by_sym = {}
     prof_by_sym = {}
     for sym in syms:
@@ -1333,6 +1358,10 @@ def run_matrix(*, cells, opt_dirs, contracts_csv, initial: float = DEFAULT_INITI
     if ARM_C in arm_list:
         guards.append(f"臂 C 固定持有 {int(params.hold_n_days or HOLD_N_DEFAULT)} 个交易日"
                       "（人工预注册值，非扫参；与 DTE 强平取较早者）")
+    if pm_ignored:
+        guards.append("profile_map 中以下标的本次未回放、未生效："
+                      + "、".join(f"{k}={v}" for k, v in sorted(pm_ignored.items()))
+                      + "（绑定已保存，不报错；只应用本次回放的标的）")
     sigs = {sym: json.dumps(params_by_sym[sym], sort_keys=True, ensure_ascii=False)
             for sym in syms}
     if len(set(sigs.values())) > 1:
@@ -1360,6 +1389,11 @@ def run_matrix(*, cells, opt_dirs, contracts_csv, initial: float = DEFAULT_INITI
             "end": end or "",
             "params": per_symbol[syms[0]]["input"]["params"],
             "params_by_symbol": params_by_sym,
+            "profile_map": ({str(k).strip().upper(): str(v).strip()
+                             for k, v in profile_map.items()
+                             if str(k).strip().upper() in set(syms)}
+                            if isinstance(profile_map, dict) else {}),
+            "profile_ignored": pm_ignored,
         },
         "matrix": {"version": MATRIX_VERSION, "symbols": syms,
                    "arms": arm_list, "cells": rows},
@@ -1462,8 +1496,10 @@ def resolve_inputs(body: dict, *, root: str | Path | None = None,
         shared["profile"] = pp.resolve(str(pf).strip()).name if str(pf).strip() != "default" else ""
 
     # 标的 ↔ profile 绑定：请求体显式给的优先，其次用调用方传入的默认表
-    # （页面 → 持久化 config）。只绑本次回放的标的，拼错即 fail-closed ——
-    # 静默忽略一个绑错的 key，就等于「以为在跑 cd13、实际在跑默认」。
+    # （页面 → 持久化 config）。绑定表是全场一份的配置，单标回放 / 矩阵只应用
+    # 本次回放的标的（C208）—— 未回放的标的不是错误，写进 payload 并打一行
+    # stderr，避免「以为在跑 cd13、实际在跑默认」这种静默。
+    # 仍 fail-closed 的只有两处：键不是 510050.SH 这种形态（拼错）、profile 未登记。
     _pm_src = body.get("profile_map")
     if _pm_src in (None, ""):
         _pm_src = profile_map
@@ -1476,16 +1512,22 @@ def resolve_inputs(body: dict, *, root: str | Path | None = None,
             _ks, _vs = str(_k).strip().upper(), str(_v).strip()
             if not _ks or not _vs or _vs == "default":
                 continue
+            if not re.match(r"^\d{6}\.[A-Z]{2}$", _ks):
+                raise ValueError(f"profile_map 的键应为 510050.SH 形式（收到 {_ks!r}）")
             _pmap[_ks] = pp.resolve(_vs).name
 
     def _bind(known) -> None:
         if not _pmap:
             return
-        unknown = sorted(set(_pmap) - set(known))
-        if unknown:
-            raise ValueError(
-                f"profile_map 含本次未回放的标的 {unknown}（本次：{sorted(known)}）")
-        shared["profile_map"] = dict(_pmap)
+        known_set = {str(k).strip().upper() for k in known}
+        used = {k: v for k, v in _pmap.items() if k in known_set}
+        ignored = {k: v for k, v in _pmap.items() if k not in known_set}
+        if used:
+            shared["profile_map"] = used
+        if ignored:
+            shared["profile_ignored"] = ignored
+            print(f"[replay] profile_map 未回放的标的已忽略：{sorted(ignored)}",
+                  file=sys.stderr, flush=True)
 
     if is_matrix:
         # 矩阵模式：underlyings = [{symbol, etf_csv}, ...]（也可传 {symbol: etf_csv}）
@@ -1731,6 +1773,10 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         k, v = item.split("=", 1)
         pmap[k.strip().upper()] = v.strip()
+    _other = sorted(k for k in pmap if k != a.underlying.strip().upper())
+    if _other:
+        print(f"[replay] profile_map 未回放的标的已忽略：{_other}"
+              f"（只应用 {a.underlying.strip().upper()}）", file=sys.stderr)
     try:
         payload = run_replay(
             etf_csv=a.etf_csv, opt_dirs=dirs, contracts_csv=a.contracts,

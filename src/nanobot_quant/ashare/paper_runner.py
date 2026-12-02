@@ -127,6 +127,21 @@ def _pool_codes() -> list[str]:
     return [code for code, _ in tape.POOL_UNDERLYINGS]
 
 
+def _profile_ignored(cfg: dict) -> list[dict]:
+    """已保存、但当前标的池未勾选的 profile 绑定（按标的名排序）。
+
+    C209：绑定表是全场一份的配置，读取时**不能**按当前标的池裁剪 ——
+    ``save_config`` 会把规范化结果写回磁盘，裁剪就等于「暂时停用某标的 →
+    保存 → 永久丢绑定」。未勾选的绑定只是本次不生效，页面用这份列表显式标出。
+    """
+    params = cfg.get("params") if isinstance(cfg.get("params"), dict) else {}
+    pmap = params.get("profile_map") if isinstance(params.get("profile_map"), dict) else {}
+    syms = {str(s).strip().upper() for s in (cfg.get("symbols") or [])}
+    return [{"symbol": str(k).strip().upper(), "profile": str(v).strip()}
+            for k, v in sorted(pmap.items())
+            if str(k).strip().upper() not in syms]
+
+
 # 费用口径一次性迁移的进程内去重（避免并发请求重复写盘 + 重复打日志）。
 _MIGRATE_LOCK = threading.Lock()
 _MIGRATED: set[str] = set()
@@ -194,15 +209,18 @@ def _normalize(cfg: dict | None) -> dict:
     merged["fee_basis"] = basis
     merged["fee_open"] = fee_open
     merged["fee_close"] = fee_close
-    # 标的一 profile 绑定：只能引用标的池内的标的 + 已登记的 profile
+    # 标的一 profile 绑定：只能引用**支持池**内的标的 + 已登记的 profile。
+    # 校验基准是支持池而不是当前勾选的标的（C209）：save_config 会把规范化结果
+    # 写回磁盘，按当前标的裁剪会让「暂时停用某标的 → 保存」永久丢掉它的绑定。
+    # 未勾选的标的只是本次不生效（state() 里以 profile_ignored 标出，不静默）。
     pmap = merged.get("profile_map") or {}
     if not isinstance(pmap, dict):
         raise ValueError("profile_map 必须是 {标的: profile 名} 字典")
     pmap = {str(k).strip().upper(): str(v).strip() for k, v in pmap.items() if str(k).strip()}
-    unknown_sym = [k for k in pmap if k not in cleaned]
+    unknown_sym = [k for k in pmap if k not in pool]
     if unknown_sym:
         raise ValueError(
-            f"profile_map 含不在标的池的标的 {unknown_sym}（当前标的池：{cleaned}）")
+            f"profile_map 含不支持的标的 {unknown_sym}（可选：{pool}）")
     for _sym, _name in pmap.items():
         try:
             pp.resolve(_name)
@@ -1011,6 +1029,8 @@ def state(limit_fills: int = FILLS_KEEP) -> dict:
         "label": "模拟账本（不接券商）",
         "config": cfg,
         "profiles": profiles,
+        # 已保存但当前标的池未勾选的绑定（C209）：不生效、不清空，页面显式标出
+        "profile_ignored": _profile_ignored(cfg),
         "pool": pool,
         "runner": runner_state(),
         "ledger": a["ledger"],
