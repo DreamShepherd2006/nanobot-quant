@@ -167,6 +167,10 @@ class PaperParams:
         if ratio < 0 or ratio > 20:
             raise ValueError(
                 f"min_premium_ratio={self.min_premium_ratio!r} 越界，须在 0–20（0 = 关）")
+        # 0 = 关闭；负数会被 `> 0` 判定当「关」静默生效 —— 非法值在入口报错。
+        if not 0 <= int(self.max_per_wave or 0) <= 10:
+            raise ValueError(
+                f"max_per_wave={self.max_per_wave!r} 非法，可选 0（关）或 1–10")
 
 
 # ``days_to_expiry`` 的唯一实现在 exit_rules（上面 import + re-export）：

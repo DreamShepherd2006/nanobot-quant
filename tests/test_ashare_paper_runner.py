@@ -313,3 +313,24 @@ def test_default_config_has_gate_off(_tmp_storage):
 def test_invalid_ratio_rejected_on_save(_tmp_storage):
     with pytest.raises(ValueError):
         pr.save_config(params={"min_premium_ratio": 99})
+
+
+# ── 同浪门 max_per_wave（2026-12-02） ─────────────────────────
+
+def test_wave_gate_default_is_off(_tmp_storage):
+    assert pr.load_config()["params"]["max_per_wave"] == 0
+
+
+def test_wave_gate_save_zero_persists(_tmp_storage):
+    """持久化里旧的 1 必须能通过页面（save_config）改回 0。"""
+    pr.save_config(params={"max_per_wave": 1})
+    assert pr.load_config()["params"]["max_per_wave"] == 1
+    cfg = pr.save_config(params={"max_per_wave": 0})
+    assert cfg["params"]["max_per_wave"] == 0
+    assert pr.load_config()["params"]["max_per_wave"] == 0
+
+
+@pytest.mark.parametrize("bad", [-1, 11])
+def test_wave_gate_invalid_rejected(_tmp_storage, bad):
+    with pytest.raises(ValueError):
+        pr.save_config(params={"max_per_wave": bad})
