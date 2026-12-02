@@ -49,7 +49,7 @@ def test_config_defaults_are_off_and_510050_only():
     assert cfg["enabled"] is False
     assert cfg["symbols"] == ["510050.SH"]
     assert cfg["interval_s"] == 60
-    assert cfg["params"]["max_per_wave"] == 1
+    assert cfg["params"]["max_per_wave"] == 0   # 2026-12-02 默认关（同浪门）
 
 
 def test_config_rejects_unknown_symbol(_tmp_storage):
@@ -188,11 +188,13 @@ def test_round_wave_gate_blocks_second_open_same_symbol(monkeypatch):
     monkeypatch.setattr(pr.tp, "setup_by_session", lambda d: d)
 
     runner = pr.PaperRunner()
-    out1 = runner.do_round(pr.load_config())
+    cfg = pr.load_config()
+    cfg["params"]["max_per_wave"] = 1      # 本用例测同浪门机制本身（该门默认已关）
+    out1 = runner.do_round(cfg)
     assert any(a["action"] == "sell_open" for a in out1["actions"])
 
     # 第二根 bar 也到 9，但同一浪已开仓 → 只 SKIP
-    out2 = runner.do_round(pr.load_config())
+    out2 = runner.do_round(cfg)
     assert any(a["action"] == "skip" and "同浪" in a.get("reason", "")
                for a in out2["actions"])
     assert sum(1 for f in pr.ledger_of(pr.load_state()).fills

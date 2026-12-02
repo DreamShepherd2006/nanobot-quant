@@ -742,7 +742,10 @@ class PaperRunner(LiveRunnerBase):
                 chain = self._chain(sym, spot, today, qcache,
                                     need_delta=pp.needs_delta(prof))
                 chains[sym] = chain
-            pick = ps.pick_put(chain, spot, today, eff)
+            pick = ps.pick_put(
+                chain, spot, today, eff,
+                exclude_codes={str(s.code) for s in led.shorts.values()
+                               if s.underlying == sym})
             if not pick:
                 _reject("no_contract", sym, f"无合适合约（候选 {len(chain)}）", **prog)
                 continue

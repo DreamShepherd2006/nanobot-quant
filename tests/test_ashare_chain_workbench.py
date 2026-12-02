@@ -68,6 +68,46 @@ def test_rank_puts_filters_and_empty():
     assert ps.rank_puts([_row("A", 2.70, EXP_40D, 0.03)], spot=2.85, today=TODAY) == []
 
 
+# ── 已持仓合约排除（叠仓须换合约，不得反复选回同一档） ────────
+
+def test_exclude_codes_picks_next_candidate_and_counts_held_pass():
+    """同一标的有多个可卖合约：排除已持仓后应选次优档，并计数 held_pass。"""
+    chain = [_row("A", 2.70, EXP_20D, 0.05),     # 净收益率更高
+             _row("B", 2.65, EXP_20D, 0.03)]
+    assert ps.pick_put(chain, 2.85, TODAY, _p())["code"] == "A"
+    stats: dict = {}
+    pick = ps.pick_put(chain, 2.85, TODAY, _p(), stats=stats,
+                       exclude_codes={"A"})
+    assert pick["code"] == "B"
+    assert stats["held_pass"] == 1
+
+
+def test_exclude_all_candidates_yields_none_with_held_pass():
+    """唯一合格档已持仓 → 无候选，但必须区分于「市场真没货」。"""
+    chain = [_row("A", 2.70, EXP_20D, 0.05)]
+    stats: dict = {}
+    assert ps.pick_put(chain, 2.85, TODAY, _p(), stats=stats,
+                       exclude_codes={"A"}) is None
+    assert stats["held_pass"] == 1
+
+
+def test_exclude_does_not_count_contracts_that_never_passed_filters():
+    """先过滤再排除：本来就不过滤的合约不得计入 held_pass（否则归因失真）。"""
+    chain = [_row("A", 2.84, EXP_20D, 0.03)]     # strike 太靠近平价 → 距离不够
+    stats: dict = {}
+    assert ps.pick_put(chain, 2.85, TODAY, _p(), stats=stats,
+                       exclude_codes={"A"}) is None
+    assert "held_pass" not in stats
+
+
+def test_no_exclude_keeps_old_behaviour():
+    """不传 exclude_codes 时行为与旧实现逐位一致（页面工作台路径）。"""
+    chain = [_row("A", 2.70, EXP_20D, 0.05), _row("B", 2.65, EXP_20D, 0.03)]
+    stats: dict = {}
+    assert ps.pick_put(chain, 2.85, TODAY, _p(), stats=stats)["code"] == "A"
+    assert "held_pass" not in stats
+
+
 # ── 候选表：口径与状态 ─────────────────────────────────────
 
 def test_candidate_round_trip_and_breakeven_fields():

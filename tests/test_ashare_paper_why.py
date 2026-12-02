@@ -108,12 +108,14 @@ def test_round_records_wave_gate_reject_on_second_open(monkeypatch):
     monkeypatch.setattr(pr.tp, "setup_by_session", lambda d: d)
 
     runner = pr.PaperRunner()
-    out1 = runner.do_round(pr.load_config())
+    cfg = pr.load_config()
+    cfg["params"]["max_per_wave"] = 1      # 本用例测同浪门拦截计数（该门默认已关）
+    out1 = runner.do_round(cfg)
     a1 = out1["arms"]["A"]
     assert a1["decisions"][SYM]["action"] == "sell_open"
     assert a1["seen"][SYM]["last_open_ts"]
 
-    out2 = runner.do_round(pr.load_config())
+    out2 = runner.do_round(cfg)
     a2 = out2["arms"]["A"]
     assert a2["rejects"].get("wave_gate") == 1
     assert a2["decisions"][SYM]["code"] == "wave_gate"
