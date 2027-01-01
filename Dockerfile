@@ -41,13 +41,13 @@ RUN pip install --break-system-packages --force-reinstall \
     && echo "✅ nanobot @dbdb146f"
 
 # ── 3. CAG + channel patches ──────────────────────────────
-RUN pip install --break-system-packages \
-        git+https://github.com/DreamShepherd2006/cloud-agent-gateway.git@v0.2.0 \
+RUN echo "[bust=108]" && pip install --break-system-packages \
+        git+https://github.com/DreamShepherd2006/cloud-agent-gateway.git@78aba5a \
     && python3 -m cloud_agent_gateway.deploy.cloud.patch_qq_reload \
     && python3 -m cloud_agent_gateway.deploy.cloud.patch_feishu_reload \
     && python3 -m cloud_agent_gateway.deploy.cloud.patch_dingtalk_reload \
     && python3 -m cloud_agent_gateway.deploy.cloud.patch_weixin_reload \
-    && echo "✅ CAG v0.2.0"
+    && echo "✅ CAG @78aba5a (PR #50 default-deny /api/squad：仅公开路径与 X-Squad-Token 端点匿名放行, bust=108)"
 
 # ── 4. nanobot-legion: patches + webui source + assets ───
 RUN echo "[bust=104]" && pip install --break-system-packages \
