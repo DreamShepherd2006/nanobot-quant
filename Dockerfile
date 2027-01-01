@@ -50,10 +50,10 @@ RUN pip install --break-system-packages \
     && echo "✅ CAG v0.2.0"
 
 # ── 4. nanobot-legion: patches + webui source + assets ───
-RUN echo "[bust=100]" && pip install --break-system-packages \
-        git+https://github.com/DreamShepherd2006/nanobot-legion.git@42730d05 \
+RUN echo "[bust=104]" && pip install --break-system-packages \
+        git+https://github.com/DreamShepherd2006/nanobot-legion.git@d244d678 \
     && python3 -m nanobot_legion.install \
-    && echo "✅ nanobot-legion @42730d05 (WS 鉴权：匿名/未授权访客 accept 前 4001 + get_agent_for_user 白名单兜底, bust=100)"
+    && echo "✅ nanobot-legion @d244d678 (PR #71 agent 管理页不再回显 api_key：掩码占位符 + 留空保持旧 key, bust=104)"
 
 # ── 4b. Build Legion webui from source ────────────────────
 RUN cd /app/legion_webui_src \
