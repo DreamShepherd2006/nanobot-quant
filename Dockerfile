@@ -41,19 +41,19 @@ RUN pip install --break-system-packages --force-reinstall \
     && echo "✅ nanobot @dbdb146f"
 
 # ── 3. CAG + channel patches ──────────────────────────────
-RUN echo "[bust=116]" && pip install --break-system-packages \
-        git+https://github.com/DreamShepherd2006/cloud-agent-gateway.git@c3a8f62 \
+RUN echo "[bust=120]" && pip install --break-system-packages \
+        git+https://github.com/DreamShepherd2006/cloud-agent-gateway.git@153d02f \
     && python3 -m cloud_agent_gateway.deploy.cloud.patch_qq_reload \
     && python3 -m cloud_agent_gateway.deploy.cloud.patch_feishu_reload \
     && python3 -m cloud_agent_gateway.deploy.cloud.patch_dingtalk_reload \
     && python3 -m cloud_agent_gateway.deploy.cloud.patch_weixin_reload \
-    && echo "✅ CAG @c3a8f62 (PR #52 /webui/bootstrap 移出 public_paths 需登录, bust=116)"
+    && echo "✅ CAG @153d02f (PR #53 drop hf-direct fallback — fail-closed detection, bust=120)"
 
 # ── 4. nanobot-legion: patches + webui source + assets ───
-RUN echo "[bust=108]" && pip install --break-system-packages \
-        git+https://github.com/DreamShepherd2006/nanobot-legion.git@079bbe4e \
+RUN echo "[bust=112]" && pip install --break-system-packages \
+        git+https://github.com/DreamShepherd2006/nanobot-legion.git@e80f378e \
     && python3 -m nanobot_legion.install \
-    && echo "✅ nanobot-legion @079bbe4e (PR #72 tests/test_http_auth.py 锁匿名 /webui/bootstrap → 403, bust=108)"
+    && echo "✅ nanobot-legion @e80f378e (PR #73 drop wildcard whitelist escape hatch (hf-direct removed), bust=112)"
 
 # ── 4b. Build Legion webui from source ────────────────────
 RUN cd /app/legion_webui_src \
