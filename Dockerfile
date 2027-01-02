@@ -37,8 +37,8 @@ print('[LUMIBOT-MULTIPLIER-OK] equity_default=100 crypto_explicit=0.1 stock_defa
 # --force-reinstall restores nanobot's version constraints.
 ENV NANOBOT_SKIP_WEBUI_BUILD=1
 RUN pip install --break-system-packages --force-reinstall \
-        git+https://github.com/DreamShepherd2006/nanobot.git@dbdb146f \
-    && echo "✅ nanobot @dbdb146f"
+        "nanobot-ai[matrix] @ git+https://github.com/DreamShepherd2006/nanobot.git@dbdb146f" \
+    && echo "✅ nanobot @dbdb146f (含 [matrix] extra)"
 
 # ── 3. CAG + channel patches ──────────────────────────────
 RUN echo "[bust=122]" && pip install --break-system-packages \
