@@ -41,13 +41,13 @@ RUN pip install --break-system-packages --force-reinstall \
     && echo "✅ nanobot @dbdb146f"
 
 # ── 3. CAG + channel patches ──────────────────────────────
-RUN echo "[bust=120]" && pip install --break-system-packages \
-        git+https://github.com/DreamShepherd2006/cloud-agent-gateway.git@153d02f \
+RUN echo "[bust=122]" && pip install --break-system-packages \
+        git+https://github.com/DreamShepherd2006/cloud-agent-gateway.git@8ed4cbf \
     && python3 -m cloud_agent_gateway.deploy.cloud.patch_qq_reload \
     && python3 -m cloud_agent_gateway.deploy.cloud.patch_feishu_reload \
     && python3 -m cloud_agent_gateway.deploy.cloud.patch_dingtalk_reload \
     && python3 -m cloud_agent_gateway.deploy.cloud.patch_weixin_reload \
-    && echo "✅ CAG @153d02f (PR #53 drop hf-direct fallback — fail-closed detection, bust=120)"
+    && echo "✅ CAG @8ed4cbf (PR #54 ms-squad /api/squad default-deny, bust=122)"
 
 # ── 4. nanobot-legion: patches + webui source + assets ───
 RUN echo "[bust=112]" && pip install --break-system-packages \
